@@ -98,7 +98,7 @@ test('a collected low survives the chart window and later alerts compare actual 
     rmSync(root, { recursive: true, force: true });
   });
 
-  const history = Array.from({ length: 180 }, (_, index) => ({
+  const history = Array.from({ length: 32 * 24 }, (_, index) => ({
     timestamp: new Date(Date.UTC(2026, 10, 25, 0, index)).toISOString(),
     pagePrice: index === 0 ? 99 : 260,
     finalPrice: index === 0 ? 99 : 260,
@@ -144,7 +144,7 @@ test('a collected low survives the chart window and later alerts compare actual 
 
   const url = 'https://item.jd.com/12345678.html';
   const { product } = await scrapeAndUpsertProduct(url);
-  assert.equal(product.priceHistory.length, 180);
+  assert.equal(product.priceHistory.length, history.length);
   assert.equal(product.priceHistory[0].timestamp, history[1].timestamp);
   assert.equal(product.allTimeLow, 99);
   assert.equal(product.allTimeLowAt, history[0].timestamp);

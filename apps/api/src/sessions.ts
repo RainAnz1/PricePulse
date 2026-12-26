@@ -2,7 +2,6 @@ import {
   BadRequestException,
   Body,
   Controller,
-  ForbiddenException,
   Get,
   Header,
   InternalServerErrorException,
@@ -13,11 +12,13 @@ import {
   Req,
 } from '@nestjs/common';
 import { chromium, BrowserContext, Page } from 'playwright';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { Request } from 'express';
 import { notifySessionExpiredToFeishu } from './feishu';
+import { getDataRoot, writeLocalJson } from './local-data';
+import { validateOrigin } from './request-origin';
 import { RemoteBrowserControls, RemotePointerInput } from './remote-browser-controls';
 
 type Platform = 'jd' | 'taobao';
@@ -69,6 +70,7 @@ interface ActiveJdQrSession {
   lastCode: number;
   lastMessage: string;
   ticket?: string;
+  pendingCheck?: Promise<unknown>;
 }
 
 interface ActiveTaobaoQrSession {
@@ -117,6 +119,7 @@ const contexts = new Map<Platform, BrowserContext>();
 const launching = new Map<Platform, Promise<BrowserContext>>();
 
 let activeJdQrSession: ActiveJdQrSession | null = null;
+const jdQrChanged = { state: 'qr_none', message: '扫码会话已变更，请重新获取二维码' };
 let headlessAuthContext: BrowserContext | null = null;
 let headlessAuthLaunching: Promise<BrowserContext> | null = null;
 let headlessLoginPage: Page | null = null;
@@ -126,32 +129,10 @@ let headlessTbPage: Page | null = null;
 
 let keepAliveTimer: NodeJS.Timeout | null = null;
 let jdVerification: Promise<JdSessionCheck> | null = null;
+let taobaoKeepAlive: Promise<TaobaoKeepAliveResult> | null = null;
 const authVersion: Record<Platform, number> = { jd: 0, taobao: 0 };
 
-/**
- * 统一解析到 Monorepo 根目录下的 .local-data，确保从根目录或 apps/api 启动时读写同一个持久化目录
- */
-export function getDataRoot(): string {
-  if (process.env.LOCALAPPDATA) return process.env.LOCALAPPDATA;
-  let dir = process.cwd();
-  for (let i = 0; i < 4; i++) {
-    const pkgPath = join(dir, 'package.json');
-    if (existsSync(pkgPath)) {
-      try {
-        const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8')) as { workspaces?: unknown };
-        if (pkg.workspaces) {
-          return join(dir, '.local-data');
-        }
-      } catch {
-        // continue walking up
-      }
-    }
-    const parent = resolve(dir, '..');
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return join(process.cwd(), '.local-data');
-}
+export { getDataRoot };
 
 export function getJdSessionFilePath(): string {
   return join(getDataRoot(), 'PriceDrop', 'sessions', 'jd.json');
@@ -232,7 +213,7 @@ export function savePersistedTaobaoSession(
   };
 
   const filePath = getTaobaoSessionFilePath();
-  writeSessionFile(filePath, session);
+  writeLocalJson(filePath, session);
   return session;
 }
 
@@ -240,34 +221,9 @@ function getSharedHeadlessProfilePath(): string {
   return join(getDataRoot(), 'PriceDrop', 'browser-profiles', 'shared-headless');
 }
 
-function writeSessionFile(filePath: string, session: PersistedJdSession | PersistedTaobaoSession): void {
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-  const temporaryPath = filePath + '.tmp';
-  writeFileSync(temporaryPath, JSON.stringify(session, null, 2), { encoding: 'utf-8', mode: 0o600 });
-  renameSync(temporaryPath, filePath);
-}
-
 function platformOf(value: string): Platform {
   if (value !== 'jd' && value !== 'taobao') throw new BadRequestException('不支持的平台');
   return value;
-}
-
-function validateOrigin(req: Request) {
-  const origin = req.get('origin');
-  const fetchSite = req.get('sec-fetch-site');
-  if (fetchSite === 'cross-site' || fetchSite === 'same-site') {
-    throw new ForbiddenException('请从当前 PricePulse 页面发起请求');
-  }
-  if (!origin) return;
-  try {
-    const parsed = new URL(origin);
-    if (!['http:', 'https:'].includes(parsed.protocol) ||
-        (fetchSite !== 'same-origin' && parsed.host !== req.get('host'))) {
-      throw new ForbiddenException('非法的请求来源协议');
-    }
-  } catch {
-    throw new ForbiddenException('非法的请求来源');
-  }
 }
 
 export function parseSetCookieHeaders(setCookieHeaders: string[]): Record<string, string> {
@@ -387,7 +343,7 @@ export function savePersistedJdSession(
   };
 
   const filePath = getJdSessionFilePath();
-  writeSessionFile(filePath, session);
+  writeLocalJson(filePath, session);
   return session;
 }
 
@@ -589,11 +545,43 @@ async function launchSharedBrowser(profileDir: string): Promise<BrowserContext> 
   }
 }
 
-async function restorePlatformCookies(context: BrowserContext, platform: Platform): Promise<void> {
-  const saved = platform === 'jd' ? loadPersistedJdSession() : loadPersistedTaobaoSession();
-  if (!saved || ('authExpiredAt' in saved && saved.authExpiredAt)) return;
+function sessionFileMissing(platform: Platform): boolean {
+  const file = platform === 'jd' ? getJdSessionFilePath() : getTaobaoSessionFilePath();
+  try {
+    return !statSync(file, { throwIfNoEntry: false });
+  } catch {
+    // A permission or disk error does not establish that the user signed out.
+    return false;
+  }
+}
 
+function removeSessionFile(file: string) {
+  try {
+    unlinkSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new InternalServerErrorException('无法移除已保存的登录凭据，请检查文件权限后重试');
+    }
+  }
+}
+
+async function clearSignedOutCookies(platform: Platform, version: number) {
+  if (headlessAuthContext && !headlessAuthClosing && authVersion[platform] === version && sessionFileMissing(platform)) {
+    await headlessAuthContext.clearCookies({ domain: accountDomains[platform] });
+  }
+}
+
+async function restorePlatformCookies(context: BrowserContext, platform: Platform): Promise<void> {
   const current = await context.cookies();
+  const saved = platform === 'jd' ? loadPersistedJdSession() : loadPersistedTaobaoSession();
+  if (!saved || ('authExpiredAt' in saved && saved.authExpiredAt)) {
+    // 退出时 Chromium 可能已空闲关闭，下一次启动需在打开商品页前清理遗留登录态。
+    if ((saved || sessionFileMissing(platform)) && current.some(cookie => accountDomains[platform].test(cookie.domain))) {
+      await context.clearCookies({ domain: accountDomains[platform] });
+    }
+    return;
+  }
+
   const cookieList = saved.cookieList?.length
     ? saved.cookieList.filter(cookie => accountDomains[platform].test(cookie.domain))
     : Object.entries(saved.cookies).map(([name, value]) => ({
@@ -619,6 +607,33 @@ export function ensureTaobaoContextCookies(context: BrowserContext): Promise<voi
 
 let headlessIdleTimer: NodeJS.Timeout | undefined;
 let headlessAuthClosing: Promise<void> | null = null;
+const loginPageTimers = new WeakMap<Page, NodeJS.Timeout>();
+
+// 仅回收无人继续操作的登录页。给扫码、短信和二次验证留足时间，不影响商品采集或验证页。
+function touchLoginPage(page: Page) {
+  const pending = loginPageTimers.get(page);
+  if (pending) {
+    pending.refresh();
+    return;
+  }
+  const timer = setTimeout(() => {
+    if (page === headlessLoginPage) {
+      headlessLoginPage = null;
+      activeJdQrSession = null;
+    }
+    if (page === headlessTbPage) {
+      headlessTbPage = null;
+      activeTaobaoQrSession = null;
+    }
+    void page.close().catch(() => {});
+  }, 10 * 60 * 1000);
+  timer.unref();
+  loginPageTimers.set(page, timer);
+  page.once('close', () => {
+    clearTimeout(timer);
+    loginPageTimers.delete(page);
+  });
+}
 
 function scheduleHeadlessIdleClose(context: BrowserContext) {
   if (headlessAuthContext !== context || headlessAuthClosing) return;
@@ -650,8 +665,13 @@ async function getSharedHeadlessContext(): Promise<BrowserContext> {
     const profileDir = getSharedHeadlessProfilePath();
     const context = await launchSharedBrowser(profileDir);
     try {
-      await ensureJdContextCookies(context);
-      await ensureTaobaoContextCookies(context);
+      // 退出可能发生在恢复 Cookie 过程中，确认版本稳定后才把上下文交给登录或采集请求。
+      let versions: Record<Platform, number>;
+      do {
+        versions = { ...authVersion };
+        await ensureJdContextCookies(context);
+        await ensureTaobaoContextCookies(context);
+      } while (versions.jd !== authVersion.jd || versions.taobao !== authVersion.taobao);
     } catch (error) {
       await context.close().catch(() => {});
       throw error;
@@ -690,6 +710,7 @@ export async function getJdHeadlessContext(): Promise<BrowserContext> {
 async function getOrOpenHeadlessJdLoginPage(forceLoginUrl = false): Promise<Page> {
   const context = await getJdHeadlessContext();
   if (headlessLoginPage && !headlessLoginPage.isClosed()) {
+    touchLoginPage(headlessLoginPage);
     const wasMobile = jdMobileLoginPages.delete(headlessLoginPage);
     const currentUrl = headlessLoginPage.url();
     if (!wasMobile && !forceLoginUrl && currentUrl && currentUrl !== 'about:blank') {
@@ -700,6 +721,7 @@ async function getOrOpenHeadlessJdLoginPage(forceLoginUrl = false): Promise<Page
     }
   } else {
     headlessLoginPage = await context.newPage();
+    touchLoginPage(headlessLoginPage);
   }
 
   await headlessLoginPage.setViewportSize({ width: 1280, height: 800 }).catch(() => {});
@@ -731,7 +753,7 @@ async function syncCookiesFromHeadlessContext(
     }
   }
 
-  if (!hasJdAuth(initialMap)) return null;
+  if (version !== authVersion.jd || !hasJdAuth(initialMap)) return null;
 
   // 如果已经拿到了核心凭证 thor 或 pt_key，但还没有拿到主站 unick / pin 等完整 Cookie，让页面访问一次 www.jd.com 补齐主站 Cookie 与昵称
   let pageNickname = '';
@@ -969,45 +991,90 @@ async function syncTaobaoCookiesFromHeadlessContext(
   });
 }
 
-export async function runTaobaoSessionKeepAlive(): Promise<{
+type TaobaoKeepAliveResult = {
   ok: boolean;
   session: PersistedTaobaoSession | null;
   message: string;
-}> {
+};
+
+function clearsTaobaoCredential(header: string): boolean {
+  const credential = header.match(/^\s*(?:cookie2|uc3|sgcookie|unb|tracknick|_nk_)=([^;]*)/i);
+  if (!credential) return false;
+  if (/^(?:deleted|"")?$/i.test(credential[1].trim())) return true;
+  const maxAge = header.match(/;\s*max-age\s*=\s*(-?\d+)/i);
+  if (maxAge) return Number(maxAge[1]) <= 0;
+  const expires = header.match(/;\s*expires\s*=\s*([^;]+)/i);
+  return Boolean(expires && Date.parse(expires[1]) <= Date.now());
+}
+
+export async function runTaobaoSessionKeepAlive(): Promise<TaobaoKeepAliveResult> {
+  if (taobaoKeepAlive) return taobaoKeepAlive;
+  taobaoKeepAlive = refreshTaobaoSession();
+  try {
+    return await taobaoKeepAlive;
+  } finally {
+    taobaoKeepAlive = null;
+  }
+}
+
+async function refreshTaobaoSession(): Promise<TaobaoKeepAliveResult> {
+  const version = authVersion.taobao;
   const session = loadPersistedTaobaoSession();
-  if (!session) {
-    return { ok: false, session: null, message: '尚未保存淘宝登录态' };
+  if (!session || !hasTaobaoAuth(session.cookies)) {
+    return { ok: false, session: null, message: '缺少完整的淘宝登录凭据，请先登录' };
   }
 
-  const mergedCookies = { ...session.cookies };
+  const cookieHeader = buildCookieHeader(session.cookies);
+  const signal = AbortSignal.timeout(7000);
+  let refreshed: Record<string, string>;
   try {
-    const res = await fetch('https://www.taobao.com/', {
+    const res = await fetch(urls.taobao, {
+      signal,
+      redirect: 'manual',
       headers: {
         'User-Agent': JD_UA,
-        Cookie: buildCookieHeader(mergedCookies),
+        Cookie: cookieHeader,
       },
     });
+    void res.body?.cancel().catch(() => {});
+    const destination = platformUrl(res.headers.get('location') || res.url, 'taobao', urls.taobao);
+    if (destination?.hostname.startsWith('login.')) {
+      return { ok: false, session: null, message: '淘宝要求重新登录，本次保活未完成' };
+    }
+    if (!res.ok || res.redirected || destination?.href !== urls.taobao) {
+      return { ok: false, session: null, message: '淘宝首页响应异常，本次保活未完成，请稍后重试' };
+    }
     const setCookies =
       typeof res.headers.getSetCookie === 'function'
         ? res.headers.getSetCookie()
         : [res.headers.get('set-cookie') || ''].filter(Boolean);
-    Object.assign(mergedCookies, parseSetCookieHeaders(setCookies));
+    refreshed = parseSetCookieHeaders(setCookies);
+    if (setCookies.some(clearsTaobaoCredential) ||
+        (refreshed.unb && session.cookies.unb && refreshed.unb !== session.cookies.unb)) {
+      return { ok: false, session: null, message: '淘宝返回的凭据已过期或与原账号不一致，本次未更新，请重新确认登录' };
+    }
   } catch {
-    // ignore transient error
+    return { ok: false, session: null, message: signal.aborted
+      ? '淘宝保活请求超时，请稍后重试' : '暂时无法完成淘宝保活，请检查网络后重试' };
   }
 
+  // 请求期间可能已退出或切换账号，旧响应不得覆盖当前会话。
+  const latest = loadPersistedTaobaoSession();
+  if (version !== authVersion.taobao || !latest || latest.updatedAt !== session.updatedAt ||
+      latest.uid !== session.uid || buildCookieHeader(latest.cookies) !== cookieHeader) {
+    return { ok: false, session: null, message: '淘宝会话已变更，请重新读取账号状态' };
+  }
   const updated = savePersistedTaobaoSession({
-    ...session,
-    cookies: mergedCookies,
-    updatedAt: session.updatedAt,
+    ...latest,
+    cookies: { ...latest.cookies, ...refreshed },
     lastKeepAliveAt: new Date().toISOString(),
-    keepAliveCount: (session.keepAliveCount ?? 0) + 1,
+    keepAliveCount: (latest.keepAliveCount ?? 0) + 1,
   });
 
   return {
     ok: true,
     session: updated,
-    message: `淘宝服务端保活完成（账号：${updated.nick}，累计保活 ${updated.keepAliveCount} 次）`,
+    message: `淘宝首页已响应保活请求（账号 ${updated.nick}）。本次未验证登录是否仍然有效。`,
   };
 }
 
@@ -1078,6 +1145,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
       if (platform === 'jd') headlessLoginPage = page;
       else headlessTbPage = page;
     }
+    touchLoginPage(page);
     const wasMobile = jdMobileLoginPages.has(page);
     const mobileLogin = platform === 'jd' && (options?.jdMobile ?? wasMobile);
     if (mobileLogin) jdMobileLoginPages.add(page);
@@ -1102,7 +1170,9 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
     source: 'qrcode' | 'sms' = 'qrcode',
     mobile?: string,
   ) {
+    const version = authVersion[platform];
     const page = await this.getOrCreateRemotePage(platform, { keepCurrent: true });
+    if (version !== authVersion[platform]) throw new BadRequestException('登录会话已变更，请重新检查账号状态');
     const url = platformUrl(page.url(), platform);
     const host = url?.hostname;
     const onJdChallenge = host === 'aq.jd.com' || host === 'safe.jd.com' || host === 'cfe.m.jd.com';
@@ -1194,6 +1264,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
     if (!page || page.isClosed() || !platformUrl(page.url(), platform)) {
       throw new BadRequestException('平台登录页尚未就绪');
     }
+    touchLoginPage(page);
     return page;
   }
 
@@ -1304,6 +1375,9 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
   @Post('jd/qrcode/start')
   async startJdQrCode(@Req() req: Request) {
     validateOrigin(req);
+    // 刷新时立即作废旧码。下一次刷新或退出后，本次请求不能再发布二维码。
+    const version = ++authVersion.jd;
+    activeJdQrSession = null;
     const now = Date.now();
     const showUrl = `${JD_QR_SHOW_URL}?appid=133&size=147&t=${now}`;
 
@@ -1314,7 +1388,9 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
 
     try {
       const context = await getJdHeadlessContext();
+      if (version !== authVersion.jd) return jdQrChanged;
       const page = await getOrOpenHeadlessJdLoginPage(true);
+      if (version !== authVersion.jd) return jdQrChanged;
 
       const inBrowserQr = await page.evaluate(async (u: string) => {
         const r = await fetch(u, { credentials: 'include' });
@@ -1345,6 +1421,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
       // fallback to direct fetch below
     }
 
+    if (version !== authVersion.jd) return jdQrChanged;
     if (!token || !qrCodeKey || !qrImage) {
       const res = await fetch(showUrl, {
         signal: AbortSignal.timeout(10000),
@@ -1370,10 +1447,12 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
       }
 
       const imageBuffer = Buffer.from(await res.arrayBuffer());
+      if (version !== authVersion.jd) return jdQrChanged;
       qrImage = `data:image/png;base64,${imageBuffer.toString('base64')}`;
 
       try {
         const context = await getJdHeadlessContext();
+        if (version !== authVersion.jd) return jdQrChanged;
         await context.addCookies(
           Object.entries(cookies).flatMap(([name, value]) => [
             { name, value, domain: '.jd.com', path: '/' },
@@ -1386,6 +1465,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
       }
     }
 
+    if (version !== authVersion.jd) return jdQrChanged;
     activeJdQrSession = {
       token,
       qrCodeKey,
@@ -1417,22 +1497,10 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
    * 当 code === 200 时，在服务端无头上下文内完成 h5st 签名与 Ticket 校验；
    * 若触发异地/新设备安全验证 (returnCode === 58 / aq.jd.com)，自动返回 verify_required 与实时浏览器验证画面，绝不伪造“京东用户 (12项Cookie)”假登录态
    */
-  private pendingJdQrCheck: Promise<unknown> | null = null;
-
   @Get('jd/qrcode/status')
   @Header('Cache-Control', 'no-store')
   async checkJdQrStatus(@Req() req: Request) {
     validateOrigin(req);
-    if (this.pendingJdQrCheck) return this.pendingJdQrCheck;
-    this.pendingJdQrCheck = this.executeJdQrCheck();
-    try {
-      return await this.pendingJdQrCheck;
-    } finally {
-      this.pendingJdQrCheck = null;
-    }
-  }
-
-  private async executeJdQrCheck() {
     const attempt = activeJdQrSession;
     if (!attempt) {
       return {
@@ -1441,7 +1509,18 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
         message: '当前没有进行中的扫码会话',
       };
     }
+    if (attempt.pendingCheck) return attempt.pendingCheck;
+    const version = authVersion.jd;
+    attempt.pendingCheck = this.executeJdQrCheck(attempt)
+      .then(result => version === authVersion.jd ? result : jdQrChanged);
+    try {
+      return await attempt.pendingCheck;
+    } finally {
+      delete attempt.pendingCheck;
+    }
+  }
 
+  private async executeJdQrCheck(attempt: ActiveJdQrSession) {
     if (Date.now() > attempt.expiresAt) {
       return {
         state: 'qr_expired',
@@ -1450,6 +1529,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
       };
     }
 
+    if (headlessLoginPage && !headlessLoginPage.isClosed()) touchLoginPage(headlessLoginPage);
     const callback = `jQuery${Math.floor(1_000_000 + Math.random() * 9_000_000)}`;
     const checkUrl = `${JD_QR_CHECK_URL}?callback=${callback}&appid=133&token=${encodeURIComponent(
       attempt.token,
@@ -1470,7 +1550,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
       typeof checkRes.headers.getSetCookie === 'function'
         ? checkRes.headers.getSetCookie()
         : [checkRes.headers.get('set-cookie') || ''].filter(Boolean);
-    if (activeJdQrSession !== attempt) return { state: 'qr_none', message: '扫码会话已变更' };
+    if (activeJdQrSession !== attempt) return jdQrChanged;
     Object.assign(attempt.cookies, parseSetCookieHeaders(checkSetCookies));
 
     const payload = parseJsonpPayload<{ code?: number; msg?: string; ticket?: string }>(rawText);
@@ -1517,7 +1597,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
           return {
             state: 'qr_error',
             code: 200,
-                  message: '扫码已确认，但未获取到登录 ticket',
+            message: '扫码已确认，但未获取到登录 ticket',
           };
         }
 
@@ -1527,13 +1607,16 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
 
         try {
           const context = await getJdHeadlessContext();
+          if (activeJdQrSession !== attempt) return jdQrChanged;
           const page = await getOrOpenHeadlessJdLoginPage();
+          if (activeJdQrSession !== attempt) return jdQrChanged;
           const cookieItems = Object.entries(qrCookiesSnapshot).flatMap(([name, value]) => [
             { name, value, domain: '.jd.com', path: '/' },
             { name, value, domain: 'qr.m.jd.com', path: '/' },
             { name, value, domain: 'passport.jd.com', path: '/' },
           ]);
           await context.addCookies(cookieItems);
+          if (activeJdQrSession !== attempt) return jdQrChanged;
 
           valJson = await page.evaluate(async (tk: string) => {
             const w = window as unknown as {
@@ -1571,12 +1654,14 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
             return (await r.json()) as { returnCode?: number; url?: string };
           }, ticket);
 
+          if (activeJdQrSession !== attempt) return jdQrChanged;
           const targetUrl = valJson.url && platformUrl(valJson.url, 'jd');
           if (targetUrl) await page.goto(targetUrl.href, { waitUntil: 'domcontentloaded', timeout: 16000 }).catch(() => {});
         } catch {
           // ignore headless ticket validation error, will run direct validation below
         }
 
+        if (activeJdQrSession !== attempt) return jdQrChanged;
         if (valJson.returnCode !== 0 && !valJson.url) {
           try {
             const validateUrl = `${JD_QR_VALIDATE_URL}?t=${encodeURIComponent(
@@ -1604,6 +1689,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
               // ignore
             }
             const context = await getJdHeadlessContext();
+            if (activeJdQrSession !== attempt) return jdQrChanged;
             await context
               .addCookies(
                 Object.entries(parsedValCookies).map(([name, value]) => ({
@@ -1615,6 +1701,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
               )
               .catch(() => {});
 
+            if (activeJdQrSession !== attempt) return jdQrChanged;
             const targetUrl = valJson.url && platformUrl(valJson.url, 'jd');
             if (targetUrl && headlessLoginPage && !headlessLoginPage.isClosed()) {
               await headlessLoginPage.goto(targetUrl.href, { waitUntil: 'domcontentloaded', timeout: 16000 }).catch(() => {});
@@ -1636,7 +1723,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
           Boolean(qrCookiesSnapshot.thor || qrCookiesSnapshot.pt_key) ||
           currentBrowserCookies.some(c => (c.name === 'thor' || c.name === 'pt_key') && c.value && c.value !== 'deleted');
 
-        if (activeJdQrSession !== attempt) return { state: 'qr_none', message: '扫码会话已变更' };
+        if (activeJdQrSession !== attempt) return jdQrChanged;
         if (!hasCoreAuth || valJson.returnCode === 58) {
           activeJdQrSession = null;
           const frame = await this.captureRemoteFrameAndCheckAuth('jd', 'qrcode');
@@ -1658,23 +1745,18 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
           lastValidateReturnCode: valJson.returnCode ?? 0,
         });
 
-        if (activeJdQrSession !== attempt) return { state: 'qr_none', message: '扫码会话已变更' };
+        if (activeJdQrSession !== attempt) return jdQrChanged;
         activeJdQrSession = null;
 
         if (!saved) return this.captureRemoteFrameAndCheckAuth('jd');
         await this.closeCompletedLoginPage('jd', headlessLoginPage);
 
         return {
-          state: 'logged_in',
           code: 200,
-          nickname: saved.nickname,
-          pin: saved.pin,
-          source: saved.source,
-          updatedAt: saved.updatedAt,
-          lastKeepAliveAt: saved.lastKeepAliveAt,
-          cookieCount: Object.keys(saved.cookies).length,
-          storagePath: getJdSessionFilePath(),
-          message: `京东扫码登录成功（账号：${saved.nickname}，共 ${Object.keys(saved.cookies).length} 项 Cookie），登录态已长期保存在服务端`,
+          ...this.jdSessionResponse({
+            state: 'logged_in', session: saved,
+            message: `京东扫码登录成功（账号：${saved.nickname}），登录凭据已保存在服务端`,
+          }),
         };
       }
       default:
@@ -1868,11 +1950,13 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
   }
 
   @Get('jd/status')
+  @Header('Cache-Control', 'no-store')
   async getJdStatus() {
     return this.jdSessionResponse(await runJdSessionKeepAlive());
   }
 
   @Post('jd/keepalive')
+  @Header('Cache-Control', 'no-store')
   async manualKeepAlive(@Req() req: Request) {
     validateOrigin(req);
     return this.getJdStatus();
@@ -1884,14 +1968,13 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
   @Post('jd/logout')
   async logoutJd(@Req() req: Request) {
     validateOrigin(req);
-    authVersion.jd++;
-    const filePath = getJdSessionFilePath();
-    if (existsSync(filePath)) unlinkSync(filePath);
+    removeSessionFile(getJdSessionFilePath());
+    const version = ++authVersion.jd;
     activeJdQrSession = null;
     const page = headlessLoginPage;
     headlessLoginPage = null;
     await page?.close().catch(() => {});
-    await headlessAuthContext?.clearCookies({ domain: accountDomains.jd });
+    await clearSignedOutCookies('jd', version);
     return {
       state: 'login_required',
       nickname: '未登录',
@@ -1990,6 +2073,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
       };
     } catch {
       removeObserver();
+      if (activeTaobaoQrSession !== attempt) return { state: 'qr_none', message: '淘宝扫码会话已变更，请重新获取二维码' };
       activeTaobaoQrSession = null;
       const frame = await this.captureRemoteFrameAndCheckAuth('taobao');
       return frame.state === 'logged_in' ? frame : {
@@ -2011,6 +2095,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
     if (attempt.lastStatus === 'CANCELED' || attempt.lastStatus === 'ERROR') {
       return { state: 'qr_cancelled', code: 105, message: '淘宝扫码已取消，请重新获取二维码' };
     }
+    if (headlessTbPage && !headlessTbPage.isClosed()) touchLoginPage(headlessTbPage);
     const url = headlessTbPage && platformUrl(headlessTbPage.url(), 'taobao');
     if (attempt.lastStatus === 'CONFIRMED' || (url && !/^login\./.test(url.hostname))) {
       activeTaobaoQrSession = null;
@@ -2193,6 +2278,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
    * 7e. 查询服务端已保存的淘宝 / 天猫登录态详情
    */
   @Get('taobao/status')
+  @Header('Cache-Control', 'no-store')
   async getTaobaoStatus() {
     const saved = loadPersistedTaobaoSession();
     const hasCoreAuthCookie = saved && hasTaobaoAuth(saved.cookies);
@@ -2208,7 +2294,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
         keepAliveCount: saved.keepAliveCount ?? 0,
         cookieCount: Object.keys(saved.cookies).length,
         storagePath: getTaobaoSessionFilePath(),
-        message: `淘宝登录态已长期保存在服务端（账号：${saved.nick}，共 ${Object.keys(saved.cookies).length} 项 Cookie）`,
+        message: `已在服务端保存淘宝账号 ${saved.nick} 的登录凭据。本次只检查本地记录，未向淘宝验证登录是否有效。`,
       };
     }
     return {
@@ -2217,7 +2303,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
       pin: '—',
       cookieCount: 0,
       message: saved
-        ? '淘宝核心登录凭证 (cookie2/uc3) 缺失或已过期，请使用下方「淘宝 App 扫码登录」重新扫码同步'
+        ? '本地保存的淘宝登录凭据不完整，请重新登录'
         : '尚未保存淘宝 / 天猫登录态，请使用下方「淘宝 App 扫码登录」或「手机号短信验证码登录」',
     };
   }
@@ -2226,6 +2312,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
    * 8. 手动触发淘宝服务端登录态保活刷新
    */
   @Post('taobao/keepalive')
+  @Header('Cache-Control', 'no-store')
   async keepAliveTaobao(@Req() req: Request) {
     validateOrigin(req);
     const res = await runTaobaoSessionKeepAlive();
@@ -2252,14 +2339,13 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
   @Post('taobao/logout')
   async logoutTaobao(@Req() req: Request) {
     validateOrigin(req);
-    authVersion.taobao++;
-    const filePath = getTaobaoSessionFilePath();
-    if (existsSync(filePath)) unlinkSync(filePath);
+    removeSessionFile(getTaobaoSessionFilePath());
+    const version = ++authVersion.taobao;
     activeTaobaoQrSession = null;
     const page = headlessTbPage;
     headlessTbPage = null;
     await page?.close().catch(() => {});
-    await headlessAuthContext?.clearCookies({ domain: accountDomains.taobao });
+    await clearSignedOutCookies('taobao', version);
     return {
       state: 'login_required',
       nickname: '未登录',
@@ -2293,6 +2379,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
   }
 
   @Post(':platform/check')
+  @Header('Cache-Control', 'no-store')
   async check(@Param('platform') input: string, @Req() req: Request) {
     validateOrigin(req);
     const platform = platformOf(input);

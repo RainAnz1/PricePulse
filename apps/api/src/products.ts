@@ -1,9 +1,9 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Delete,
-  ForbiddenException,
   GatewayTimeoutException,
   Get,
   Header,
@@ -17,16 +17,18 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { Request } from 'express';
 import { notifyDelistToFeishu, notifyPriceDropToFeishu } from './feishu';
+import type { FeishuResult } from './feishu';
 import { isJdVerificationTitle, scrapeJdProduct } from './jd-product';
 import { productLogger } from './product-collection';
 import type { CollectedProduct } from './product-collection';
-import { ProductIdentity, resolveAndParseProductUrl } from './product-url';
+import { parseProductUrl, ProductIdentity, resolveAndParseProductUrl } from './product-url';
 import type { RemotePointerInput } from './remote-browser-controls';
-import { getDataRoot } from './sessions';
+import { getDataRoot, writeLocalJson } from './local-data';
+import { validateOrigin } from './request-origin';
 import { scrapeTaobaoProduct } from './taobao-product';
 import type { TaobaoCollectionOptions } from './taobao-product';
 import {
@@ -41,6 +43,7 @@ export interface PriceHistoryPoint {
   subsidyPrice: number | null;
   finalPrice: number | null;
   inStock: boolean;
+  stockText?: string;
   note?: string;
 }
 
@@ -57,117 +60,203 @@ export interface MonitoredProduct extends CollectedProduct {
   initialPrice: number | null;
   previousFinalPrice: number | null;
   lastDropAmount: number;
+  targetPrice?: number;
+  targetReached?: boolean;
+  targetRetryVersion?: string;
+  pausedAt?: string;
+  awaitingRefresh?: boolean;
   historySource: 'fetched_or_realtime' | 'realtime' | 'observed';
   priceHistory: PriceHistoryPoint[];
   createdAt: string;
   updatedAt: string;
   lastAutomaticCollectionAt?: string;
+  lastCollectionError?: string;
 }
 
 let monitorInterval: NodeJS.Timeout | null = null;
+let idleSchedule: { revision: string; dueAt: number } | undefined;
 const automaticCollectionInterval = 60 * 60 * 1000;
 const monitorTick = 60 * 1000;
 const firstJdRetryDelay = 15 * 60 * 1000;
-const waitingForJdPriceMessage = '京东暂时限制访问，链接已保存，等待巡检采集价格。';
+const priceHistoryLimit = 32 * 24;
+
+function waitingForJdPriceMessage(product: MonitoredProduct) {
+  const minutes = Math.ceil((Date.parse(product.createdAt) + firstJdRetryDelay - Date.now()) / 60000);
+  const delay = minutes > 0 ? `，约 ${minutes} 分钟后可重试` : '';
+  return `京东暂时限制访问，链接已保存，等待巡检采集价格${delay}。`;
+}
+
+function collectionMessage({ product, isNew, pushNotice }: ProductScrapeResult, withTitle = false): string {
+  if (product.pausedAt) return '该规格已在关注列表中，当前已暂停。如需继续采集，请恢复监控。';
+  if (!product.priceHistory.length) return waitingForJdPriceMessage(product);
+  const action = isNew ? '已加入监控' : withTitle ? `已刷新「${product.title.slice(0, 24)}${product.title.length > 24 ? '…' : ''}」` : '已刷新价格';
+  const parts = [action];
+  if (!product.inStock) {
+    parts.push(product.stockText || '无货', `当时标价 ¥${product.pagePrice.toFixed(2)}`);
+  } else {
+    parts.push(`页面标价 ¥${product.pagePrice.toFixed(2)}`);
+    if (product.couponPrice != null && product.couponPrice !== product.finalPrice) {
+      parts.push(`券后 ¥${product.couponPrice.toFixed(2)}`);
+    }
+    const label = product.hasSubsidy ? '国补后到手' : product.couponPrice === product.finalPrice ? '券后到手' : '预估到手';
+    parts.push(product.finalPrice === null ? '暂未采到到手价' : `${label} ¥${product.finalPrice.toFixed(2)}`);
+  }
+  return parts.join(' · ') + (pushNotice ? '。' + pushNotice : '');
+}
 
 function getProductsStorePath(): string {
   return join(getDataRoot(), 'PriceDrop', 'data', 'products.json');
 }
 
-function validateOrigin(req: Request) {
-  const origin = req.get('origin');
-  if (!origin) return;
+function getProductsRevision(): string {
   try {
-    const parsed = new URL(origin);
-    if (!['http:', 'https:'].includes(parsed.protocol)) {
-      throw new ForbiddenException('非法的请求来源协议');
-    }
+    const file = statSync(getProductsStorePath(), { bigint: true, throwIfNoEntry: false });
+    return file ? `${file.mtimeNs}-${file.size}-${file.ino}` : 'empty';
   } catch {
-    throw new ForbiddenException('非法的请求来源');
+    throw new ServiceUnavailableException('无法读取商品数据，请检查 products.json 所在目录的权限');
   }
 }
 
 const simulatedPriceNotes = new Set(['历史参考价', '近期日常价', '每日历史巡检', '促销调价记录', '国补生效巡检']);
 
+function dropAmount(previous: number | null, current: number | null, inStock: boolean): number {
+  return inStock && previous != null && current != null && current < previous
+    ? Number((previous - current).toFixed(2)) : 0;
+}
+
 function normalizePriceHistory(product: MonitoredProduct): MonitoredProduct {
   const oldHistory = Array.isArray(product.priceHistory) ? product.priceHistory : [];
   const priceHistory = oldHistory.filter(point =>
-    point && (point.finalPrice === null || (Number.isFinite(point.finalPrice) && point.finalPrice > 0)) &&
+    point && (point.finalPrice == null || (Number.isFinite(point.finalPrice) && point.finalPrice > 0)) &&
     Number.isFinite(point.pagePrice) && point.pagePrice > 0 &&
     Number.isFinite(Date.parse(point.timestamp)) &&
     !simulatedPriceNotes.has(point.note ?? '') && !/^降价触发 \(-¥\d+\)$/.test(point.note ?? ''),
   ).map(point => {
-    // Older JD samples used the page price when no final quote was available.
-    if (product.platform === 'jd' && product.historySource !== 'observed' &&
-        point.finalPrice === point.pagePrice && !point.couponPrice && !point.subsidyPrice) {
+    // Keep a valid reference-only observation even when an older file omitted finalPrice.
+    const legacyJdReference = product.platform === 'jd' && product.historySource !== 'observed' &&
+      point.finalPrice === point.pagePrice && !point.couponPrice && !point.subsidyPrice;
+    if (point.finalPrice === undefined || legacyJdReference) {
       return { ...point, finalPrice: null };
     }
     return point;
   });
   const sameHistory = priceHistory.length === oldHistory.length && priceHistory.every((point, i) => point === oldHistory[i]);
-  if (sameHistory && product.historySource === 'observed') return product;
-  if (sameHistory && product.platform !== 'jd' && product.historySource === 'realtime') {
-    return { ...product, historySource: 'observed' };
-  }
-
-  const quoted = priceHistory.filter((point): point is PriceHistoryPoint & { finalPrice: number } => point.finalPrice !== null);
+  const observed = product.historySource === 'observed' ||
+    (product.platform !== 'jd' && product.historySource === 'realtime');
+  const quoted = priceHistory.filter((point): point is PriceHistoryPoint & { finalPrice: number } =>
+    point.inStock && point.finalPrice !== null);
   const lowPoint = quoted.reduce<(typeof quoted)[number] | undefined>(
     (low, point) => !low || point.finalPrice < low.finalPrice ? point : low,
     undefined,
   );
   const latest = priceHistory.at(-1);
-  const previous = quoted.at(latest?.finalPrice == null ? -1 : -2);
+  const previous = quoted.at(latest?.inStock && latest.finalPrice !== null ? -2 : -1);
+  // 修正旧版本把无货报价计为最低价的情况。已滑出记录窗口的真实低价沿用原值。
+  const keepLow = observed && product.allTimeLow != null && (!lowPoint || product.allTimeLow <= lowPoint.finalPrice) &&
+    !oldHistory.some(point => point?.finalPrice === product.allTimeLow &&
+      (!product.allTimeLowAt || point.timestamp === product.allTimeLowAt));
+  const allTimeLow = keepLow ? product.allTimeLow : lowPoint?.finalPrice ?? null;
+  const allTimeLowAt = keepLow ? product.allTimeLowAt : lowPoint?.timestamp ?? null;
+  const truncated = observed && priceHistory.length > 0 &&
+    priceHistory[0].note !== '首次添加采集' && priceHistory[0].timestamp !== product.createdAt;
+  const initialPrice = (truncated ? product.initialPrice : null) ?? quoted[0]?.finalPrice ?? null;
+  // A retained out-of-stock point with the same price cannot disprove an earlier valid quote.
+  const keepPrevious = truncated && sameHistory && !previous;
+  const previousFinalPrice = previous?.finalPrice ?? (keepPrevious ? product.previousFinalPrice ?? null : null);
+  const lastDropAmount = dropAmount(previousFinalPrice, latest?.finalPrice ?? null, Boolean(latest?.inStock));
+  if (sameHistory && observed) {
+    if (product.historySource === 'observed' && product.lastDropAmount === lastDropAmount &&
+        product.previousFinalPrice === previousFinalPrice && product.initialPrice === initialPrice &&
+        product.allTimeLow === allTimeLow && product.allTimeLowAt === allTimeLowAt) return product;
+    return { ...product, historySource: 'observed', allTimeLow, allTimeLowAt, initialPrice, previousFinalPrice, lastDropAmount };
+  }
   return {
     ...product,
+    inStock: latest?.inStock ?? false,
     pagePrice: latest?.pagePrice ?? 0,
     couponPrice: latest?.couponPrice ?? null,
     subsidyPrice: latest?.subsidyPrice ?? null,
     finalPrice: latest?.finalPrice ?? null,
-    allTimeLow: lowPoint?.finalPrice ?? null,
-    allTimeLowAt: lowPoint?.timestamp ?? null,
+    allTimeLow,
+    allTimeLowAt,
     allTimeHigh: priceHistory.length ? Math.max(...priceHistory.map(point => point.pagePrice)) : null,
-    initialPrice: quoted[0]?.finalPrice ?? null,
-    previousFinalPrice: previous?.finalPrice ?? null,
-    lastDropAmount: previous && latest?.finalPrice != null
-      ? Math.max(0, Number((previous.finalPrice - latest.finalPrice).toFixed(2))) : 0,
+    initialPrice,
+    previousFinalPrice,
+    lastDropAmount,
     historySource: 'observed',
     priceHistory,
     updatedAt: latest?.timestamp ?? product.updatedAt,
   };
 }
 
-export function loadMonitoredProducts(): MonitoredProduct[] {
+function readProductStore(): { products: MonitoredProduct[]; migrated: boolean } {
   const filePath = getProductsStorePath();
-  if (!existsSync(filePath)) return [];
   let parsed: MonitoredProduct[];
   try {
     const raw = readFileSync(filePath, 'utf-8');
     parsed = JSON.parse(raw) as MonitoredProduct[];
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { products: [], migrated: false };
+    throw new ServiceUnavailableException('无法读取商品数据，请检查 products.json 内容和文件权限');
   }
-  if (!Array.isArray(parsed)) return [];
+  if (!Array.isArray(parsed) || parsed.some(product =>
+    typeof product?.key !== 'string' || !product.key || !Array.isArray(product.priceHistory)
+  )) {
+    throw new ServiceUnavailableException('商品数据格式异常，请检查 products.json 或从备份恢复');
+  }
 
   const products = parsed.map(normalizePriceHistory);
   if (products.some((product, index) => product !== parsed[index])) {
     try {
       saveMonitoredProducts(products);
+      return { products, migrated: true };
     } catch {
       productLogger.warn('旧价格历史已过滤，暂时无法写回商品数据文件');
     }
   }
-  return products;
+  return { products, migrated: false };
 }
 
-export function saveMonitoredProducts(products: MonitoredProduct[]): MonitoredProduct[] {
-  const filePath = getProductsStorePath();
-  mkdirSync(dirname(filePath), { recursive: true });
-  const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporaryPath, JSON.stringify(products, null, 2), { encoding: 'utf-8', mode: 0o600 });
-    renameSync(temporaryPath, filePath);
-  } finally {
-    rmSync(temporaryPath, { force: true });
+export function loadMonitoredProducts(): MonitoredProduct[] {
+  return readProductStore().products;
+}
+
+function findProduct(products: MonitoredProduct[], id: string): MonitoredProduct | undefined {
+  const matches = products.filter(product => product.key === id || product.id === id);
+  if (matches.length > 1) throw new ConflictException(id.includes(':')
+    ? '该规格存在重复监控记录，请检查 products.json' : '该商品 ID 对应多个监控项，请指定平台和规格');
+  return matches[0];
+}
+
+function requireProduct(products: MonitoredProduct[], id: string, expectedCreatedAt?: string): MonitoredProduct {
+  const product = findProduct(products, id);
+  if (!product) throw new NotFoundException('未找到该监控商品');
+  if (expectedCreatedAt !== undefined && expectedCreatedAt !== product.createdAt) {
+    throw new ConflictException('该规格已被重新添加，请核对最新记录后再操作');
+  }
+  return product;
+}
+
+// Keep only the changed keys, never a second copy of price histories. A restart, an
+// external edit or a bulk migration breaks the chain and forces a complete response.
+const recentChanges: { before: string; key: string }[] = [];
+let latestRevision: string | undefined;
+
+export function saveMonitoredProducts(products: MonitoredProduct[], changedKey?: string): MonitoredProduct[] {
+  const before = changedKey ? getProductsRevision() : undefined;
+  writeLocalJson(getProductsStorePath(), products, { compact: true });
+  idleSchedule = undefined;
+  if (before === undefined || before !== latestRevision) recentChanges.length = 0;
+  latestRevision = undefined;
+  if (before && changedKey) {
+    try {
+      latestRevision = getProductsRevision();
+      recentChanges.push({ before, key: changedKey });
+      if (recentChanges.length > 64) recentChanges.shift();
+    } catch {
+      // The data is already on disk. Losing the change list only affects transfer size.
+      recentChanges.length = 0;
+    }
   }
   return products;
 }
@@ -187,6 +276,7 @@ interface ProductScrapeResult {
   isNew: boolean;
   priceDropped: boolean;
   feishuPushed: boolean;
+  pushNotice?: string;
 }
 
 interface ProductScrapeRequest {
@@ -202,6 +292,20 @@ type ProductCollectionOptions = TaobaoCollectionOptions & {
 
 let activeScrape: (ProductScrapeRequest & { finished: Promise<void> }) | undefined;
 let pendingScrape: ProductScrapeRequest | undefined;
+
+// 淘宝验证恢复复用同一 identity，校验原监控项可防止旧采集写回已移除或重新添加的商品。
+const originalCreatedAt = new WeakMap<ProductIdentity, string>();
+
+function checkCollectionTarget(identity: ProductIdentity, product?: MonitoredProduct) {
+  if (originalCreatedAt.has(identity) && (!product || product.createdAt !== originalCreatedAt.get(identity))) {
+    throw new NotFoundException('原监控商品已移除，本次采集未保存');
+  }
+  if (product?.pausedAt) throw new ConflictException('该规格已暂停监控，本次采集未保存');
+}
+
+function productKey(identity: ProductIdentity): string {
+  return `${identity.platform}:${identity.id}:${identity.skuId || 'default'}`;
+}
 
 function productCollectionBusy(key: string, reason: 'queue_full' | 'queue_timeout') {
   productLogger.warn(JSON.stringify({
@@ -219,12 +323,16 @@ export async function scrapeAndUpsertProduct(
   { waitForSlot = true, access, saveOnJdRateLimit = false, automatic = false }: ProductCollectionOptions = {},
 ): Promise<ProductScrapeResult> {
   const identity = await resolveAndParseProductUrl(rawUrl);
-  const key = `${identity.platform}:${identity.id}:${identity.skuId || 'default'}`;
-  if (identity.platform === 'jd') {
-    const pending = loadMonitoredProducts().find(product => product.key === key && product.priceHistory.length === 0);
-    if (pending && Date.now() - Date.parse(pending.createdAt) < firstJdRetryDelay) {
-      return { product: pending, isNew: false, priceDropped: false, feishuPushed: false };
-    }
+  const key = productKey(identity);
+  const original = findProduct(loadMonitoredProducts(), key);
+  // Re-adding the same link should locate a paused item without re-enabling it.
+  if (original?.pausedAt) {
+    return { product: original, isNew: false, priceDropped: false, feishuPushed: false };
+  }
+  if (original) originalCreatedAt.set(identity, original.createdAt);
+  if (identity.platform === 'jd' && original?.priceHistory.length === 0 &&
+      Date.now() - Date.parse(original.createdAt) < firstJdRetryDelay) {
+    return { product: original, isNew: false, priceDropped: false, feishuPushed: false };
   }
 
   try {
@@ -235,6 +343,7 @@ export async function scrapeAndUpsertProduct(
         'code' in response && response.code === 'JD_RATE_LIMITED') {
       const products = loadMonitoredProducts();
       const existing = products.find(product => product.key === key);
+      checkCollectionTarget(identity, existing);
       if (!existing) {
         const product = savePendingJdProduct(identity, key, products);
         return { product, isNew: true, priceDropped: false, feishuPushed: false };
@@ -284,7 +393,7 @@ function savePendingJdProduct(identity: ProductIdentity, key: string, products: 
     createdAt: now,
     updatedAt: now,
   };
-  saveMonitoredProducts([product, ...products]);
+  saveMonitoredProducts([product, ...products], key);
   return product;
 }
 
@@ -306,6 +415,7 @@ function enqueueProductScrape(
     .then(() => {
       clearTimeout(waitTimer);
       pendingScrape = undefined;
+      checkCollectionTarget(identity, findProduct(loadMonitoredProducts(), key));
       return startProductScrape(identity, key, { access, automatic });
     })
     .finally(() => {
@@ -318,10 +428,20 @@ function enqueueProductScrape(
 
 function startProductScrape(
   identity: ProductIdentity, key: string, options: ProductCollectionOptions,
+  initialProducts?: MonitoredProduct[],
 ): Promise<ProductScrapeResult> {
+  if (options.automatic) {
+    // The scheduler has already read this snapshot and has not yielded to other requests yet.
+    const products = initialProducts ?? loadMonitoredProducts();
+    const target = requireProduct(products, key);
+    checkCollectionTarget(identity, target);
+    target.lastAutomaticCollectionAt = new Date().toISOString();
+    saveMonitoredProducts(products, key);
+  }
   const signal = AbortSignal.timeout(45000);
+  const stopDeadline = () => signal.removeEventListener('abort', onTimeout);
   function releaseSlot() {
-    signal.removeEventListener('abort', onTimeout);
+    stopDeadline();
     if (activeScrape?.response === response) activeScrape = undefined;
   }
   let onTimeout: () => void;
@@ -329,7 +449,7 @@ function startProductScrape(
     onTimeout = () => reject(new GatewayTimeoutException('商品详情采集超时，请稍后重试'));
     signal.addEventListener('abort', onTimeout, { once: true });
   });
-  const work = scrapeAndSaveProduct(identity, key, signal, options);
+  const work = scrapeAndSaveProduct(identity, key, signal, options, stopDeadline);
   const response = Promise.race([work, timeout]);
   // Keep the browser slot occupied until the timed-out page has closed.
   const finished = work.then(releaseSlot, releaseSlot);
@@ -337,26 +457,53 @@ function startProductScrape(
   return response;
 }
 
+function automaticCollectionError(error: unknown): string {
+  const response = error instanceof BadRequestException ? error.getResponse() : null;
+  const code = response && typeof response === 'object' && 'code' in response ? response.code : null;
+  switch (code) {
+    case 'JD_RATE_LIMITED': return '京东暂时限制了访问频率';
+    case 'JD_PRICE_ACCESS_DENIED': return '京东暂未允许读取价格';
+    case 'JD_VERIFICATION_REQUIRED': return '京东商品页需要安全验证';
+    case 'TAOBAO_VERIFICATION_REQUIRED': return '淘宝商品页需要验证，请手动刷新价格';
+    case 'TAOBAO_SKU_REQUIRED': return '商品有多个规格，请在淘宝选好规格后重新添加链接';
+    case 'JD_LOGIN_REQUIRED':
+    case 'TAOBAO_LOGIN_REQUIRED':
+    case 'TAOBAO_SESSION_EXPIRED': return '请检查平台账号登录状态';
+    case 'JD_PRICE_UNAVAILABLE':
+    case 'TAOBAO_PRICE_UNAVAILABLE': return '暂未读取到该规格的价格';
+    default: return '采集失败，将在下次巡检时重试';
+  }
+}
+
 async function scrapeAndSaveProduct(
   identity: ProductIdentity, key: string, signal: AbortSignal, options: ProductCollectionOptions,
+  onSaved: () => void,
 ): Promise<ProductScrapeResult> {
-  if (options.automatic) {
-    const products = loadMonitoredProducts();
-    const target = products.find(product => product.key === key);
-    if (!target) throw new NotFoundException('未找到该监控商品');
-    target.lastAutomaticCollectionAt = new Date().toISOString();
-    saveMonitoredProducts(products);
-  }
-  const scraped =
-    identity.platform === 'jd'
+  let scraped: CollectedProduct;
+  try {
+    scraped = identity.platform === 'jd'
       ? await scrapeJdProduct(identity, signal)
       : await scrapeTaobaoProduct(identity, signal, options);
-  signal.throwIfAborted();
+    signal.throwIfAborted();
+  } catch (error) {
+    if (options.automatic) {
+      const products = loadMonitoredProducts();
+      const target = requireProduct(products, key);
+      checkCollectionTarget(identity, target);
+      target.lastCollectionError = signal.aborted ? '采集超时，将在下次巡检时重试' : automaticCollectionError(error);
+      saveMonitoredProducts(products, key);
+    }
+    throw error;
+  }
   const products = loadMonitoredProducts();
   const existingIdx = products.findIndex(p => p.key === key);
-  const existing = existingIdx >= 0 ? products[existingIdx] : null;
+  const existing = existingIdx >= 0 ? products[existingIdx] : undefined;
+  checkCollectionTarget(identity, existing);
   if (!existing && options.automatic) throw new NotFoundException('未找到该监控商品');
   const existingJd = identity.platform === 'jd' ? existing : null;
+  const previousShop = existing?.shopName;
+  const knownShop = previousShop && !['京东自营 / 官方旗舰店', '天猫官方旗舰店', '淘宝店铺', '店铺待采集'].includes(previousShop)
+    ? previousShop : '';
 
   const nowIso = new Date().toISOString();
   const newPoint: PriceHistoryPoint = {
@@ -366,21 +513,29 @@ async function scrapeAndSaveProduct(
     subsidyPrice: scraped.subsidyPrice,
     finalPrice: scraped.finalPrice,
     inStock: scraped.inStock,
+    stockText: scraped.stockText,
     note: options.automatic ? '自动巡检采集' : existing?.priceHistory.length ? '手动刷新采集' : '首次添加采集',
   };
 
-  const priceHistory = [...(existing?.priceHistory ?? []), newPoint].slice(-180);
+  // One month at the normal hourly cadence, with room for manual refreshes.
+  const priceHistory = [...(existing?.priceHistory ?? []), newPoint].slice(-priceHistoryLimit);
   const finalPrice = newPoint.finalPrice;
   const previousLow = existing?.allTimeLow ?? null;
-  const isNewLow = finalPrice !== null && (previousLow === null || finalPrice < previousLow);
+  const isNewLow = scraped.inStock && finalPrice !== null && (previousLow === null || finalPrice < previousLow);
   const allTimeLow = isNewLow ? finalPrice : previousLow;
   const allTimeHigh = Math.max(existing?.allTimeHigh ?? 0, newPoint.pagePrice);
   const allTimeLowAt = isNewLow ? nowIso : existing?.allTimeLowAt ?? null;
-  const previousFinalPrice = existing?.finalPrice ?? existing?.previousFinalPrice ?? null;
-  const priceDropped = finalPrice !== null && previousFinalPrice !== null && finalPrice < previousFinalPrice;
-  const lastDropAmount = priceDropped
-    ? Number((previousFinalPrice - finalPrice).toFixed(2))
-    : finalPrice === null ? 0 : existing?.lastDropAmount ?? 0;
+  const previousFinalPrice = (existing?.inStock === false ? null : existing?.finalPrice) ?? existing?.previousFinalPrice ?? null;
+  const lastDropAmount = dropAmount(previousFinalPrice, finalPrice, scraped.inStock);
+  const priceDropped = lastDropAmount > 0;
+  const targetPrice = existing?.targetPrice;
+  // A reference-only observation cannot confirm that the price crossed back above the target.
+  const targetReached = targetPrice != null && scraped.inStock &&
+    (finalPrice === null ? Boolean(existing?.targetReached) : finalPrice <= targetPrice);
+  // Only a fresh, in-stock quote from a scheduled check can consume a retry.
+  const pendingRetry = targetReached ? existing?.targetRetryVersion : undefined;
+  const retryVersion = options.automatic && finalPrice !== null ? pendingRetry : undefined;
+  const shouldAlert = targetPrice == null ? priceDropped : targetReached && (!existing?.targetReached || retryVersion !== undefined);
 
   const updatedProduct: MonitoredProduct = {
     key,
@@ -391,8 +546,8 @@ async function scrapeAndSaveProduct(
     canonicalUrl: identity.canonicalUrl,
     title: existingJd && scraped.title.startsWith('京东商品 #') && !isJdVerificationTitle(existingJd.title)
       ? existingJd.title : scraped.title,
-    imageUrl: scraped.imageUrl || existingJd?.imageUrl || '',
-    shopName: scraped.shopName === '京东自营 / 官方旗舰店' ? existingJd?.shopName || scraped.shopName : scraped.shopName,
+    imageUrl: scraped.imageUrl || existing?.imageUrl || '',
+    shopName: scraped.shopName || knownShop || '店铺待确认',
     brandName: scraped.brandName === '京东商品' ? existingJd?.brandName || scraped.brandName : scraped.brandName,
     spec: scraped.spec === '默认规格' ? existingJd?.spec || scraped.spec : scraped.spec,
     category: scraped.category || existingJd?.category || '',
@@ -410,9 +565,11 @@ async function scrapeAndSaveProduct(
     allTimeLow,
     allTimeLowAt,
     allTimeHigh,
-    initialPrice: existing?.initialPrice ?? newPoint.finalPrice,
+    initialPrice: existing?.initialPrice ?? (scraped.inStock ? finalPrice : null),
     previousFinalPrice,
     lastDropAmount,
+    ...(targetPrice != null ? { targetPrice, targetReached } : {}),
+    ...(pendingRetry !== undefined && retryVersion === undefined ? { targetRetryVersion: pendingRetry } : {}),
     historySource: 'observed',
     priceHistory,
     createdAt: existing?.createdAt || nowIso,
@@ -425,16 +582,32 @@ async function scrapeAndSaveProduct(
   } else {
     products.unshift(updatedProduct);
   }
-  saveMonitoredProducts(products);
+  saveMonitoredProducts(products, key);
+  const savedRevision = latestRevision;
+  // Once committed, a slow notification must not report the collection itself as timed out.
+  onSaved();
 
-  let feishuPushed = false;
-  if (priceDropped && finalPrice !== null && allTimeLow !== null) {
-    const pushRes = await notifyPriceDropToFeishu({
+  let delivery: FeishuResult | undefined;
+  const spec = updatedProduct.skuId ? `${updatedProduct.spec} · SKU ${updatedProduct.skuId}` : updatedProduct.spec;
+  if (existing?.inStock && !updatedProduct.inStock) {
+    delivery = await notifyDelistToFeishu({
+      spec,
+      platform: updatedProduct.platform,
+      title: updatedProduct.title,
+      url: updatedProduct.canonicalUrl,
+      lastPrice: previousFinalPrice ?? existing.pagePrice,
+      referenceOnly: previousFinalPrice === null,
+      reason: updatedProduct.stockText,
+    });
+  } else if (shouldAlert && finalPrice !== null && allTimeLow !== null) {
+    delivery = await notifyPriceDropToFeishu({
+      spec,
       platform: updatedProduct.platform,
       productId: updatedProduct.id,
       title: updatedProduct.title,
       shopName: updatedProduct.shopName,
       url: updatedProduct.canonicalUrl,
+      targetPrice,
       previousPrice: previousFinalPrice,
       currentFinalPrice: finalPrice,
       pagePrice: updatedProduct.pagePrice,
@@ -445,39 +618,85 @@ async function scrapeAndSaveProduct(
       subsidyLabel: updatedProduct.subsidyLabel,
       allTimeLow,
       isNewAllTimeLow: previousLow !== null && isNewLow,
-    });
-    feishuPushed = pushRes.ok;
-  } else if (previousFinalPrice !== null && existing?.inStock && !updatedProduct.inStock) {
-    await notifyDelistToFeishu({
-      platform: updatedProduct.platform,
-      title: updatedProduct.title,
-      url: updatedProduct.canonicalUrl,
-      lastPrice: previousFinalPrice,
-      reason: updatedProduct.stockText,
-    });
+    }, false, retryVersion);
+    if (targetPrice != null && retryVersion === undefined && delivery.status === 'error' &&
+        delivery.configVersion !== undefined) {
+      rememberRejectedTarget(updatedProduct, delivery.configVersion);
+    }
   }
 
+  // A second tab may have edited this item while the notification was in flight.
+  const current = delivery && savedRevision !== latestRevision
+    ? findProduct(loadMonitoredProducts(), key) : updatedProduct;
+  if (!current || current.createdAt !== updatedProduct.createdAt) {
+    throw new ConflictException('原监控商品已移除或已重新添加，请同步关注列表');
+  }
   return {
-    product: updatedProduct,
+    product: current,
     isNew: !existing,
     priceDropped,
-    feishuPushed,
+    feishuPushed: Boolean(delivery?.ok),
+    pushNotice: delivery?.status && !delivery.ok ? delivery.message : undefined,
   };
+}
+
+function rememberRejectedTarget(sent: MonitoredProduct, configVersion: string) {
+  try {
+    // Do not overwrite pauses, edits, or removal while the webhook was in flight.
+    const products = loadMonitoredProducts();
+    const current = findProduct(products, sent.key);
+    if (!current || current.createdAt !== sent.createdAt || current.updatedAt !== sent.updatedAt ||
+        current.pausedAt || current.awaitingRefresh || current.targetPrice !== sent.targetPrice || !current.targetReached) return;
+    current.targetRetryVersion = configVersion;
+    saveMonitoredProducts(products, current.key);
+    sent.targetRetryVersion = configVersion;
+  } catch {
+    productLogger.warn('价格记录已保存，但未能记录目标价提醒的补发状态');
+  }
 }
 
 async function collectNextDueProduct() {
   if (activeScrape || pendingScrape) return;
   const now = Date.now();
-  const next = loadMonitoredProducts().map(product => {
+  const revision = getProductsRevision();
+  if (idleSchedule?.revision === revision && now < idleSchedule.dueAt) return;
+
+  const products = loadMonitoredProducts();
+  let next: MonitoredProduct | undefined;
+  let earliest = Infinity;
+  const counts = new Map<string, number>();
+  for (const product of products) counts.set(product.key, (counts.get(product.key) ?? 0) + 1);
+  if (counts.size !== products.length) productLogger.warn('已跳过重复的监控规格，请检查 products.json');
+  for (const product of products) {
+    if (product.pausedAt || counts.get(product.key) !== 1) continue;
     const lastAttempt = Date.parse(product.lastAutomaticCollectionAt ?? '') || 0;
     const lastUpdate = Date.parse(product.updatedAt) || Date.parse(product.createdAt) || 0;
     const firstPendingCheck = product.platform === 'jd' && product.priceHistory.length === 0 && !lastAttempt;
     const dueAt = Math.max(lastAttempt, lastUpdate) + (firstPendingCheck ? firstJdRetryDelay : automaticCollectionInterval);
-    return { product, dueAt };
-  }).filter(item => item.dueAt <= now).sort((a, b) => a.dueAt - b.dueAt)[0];
-  if (next) {
-    await scrapeAndUpsertProduct(next.product.canonicalUrl, { waitForSlot: false, automatic: true });
+    if (dueAt < earliest) {
+      earliest = dueAt;
+      next = product;
+    }
   }
+  if (!next || earliest > now) {
+    idleSchedule = { revision, dueAt: earliest };
+    return;
+  }
+  idleSchedule = undefined;
+
+  // 只解析已保存的标准链接。坏链接也要计为一次尝试，以免每轮都阻塞其他商品。
+  let identity: ProductIdentity;
+  try {
+    identity = parseProductUrl(next.canonicalUrl);
+    if (productKey(identity) !== next.key) throw new Error('Mismatched product key');
+  } catch {
+    next.lastAutomaticCollectionAt = new Date(now).toISOString();
+    next.lastCollectionError = '保存的链接无效或与监控规格不符，请检查商品链接';
+    saveMonitoredProducts(products, next.key);
+    return;
+  }
+  originalCreatedAt.set(identity, next.createdAt);
+  await startProductScrape(identity, next.key, { automatic: true }, products);
 }
 
 @Controller('products')
@@ -492,18 +711,42 @@ export class ProductsController implements OnModuleInit, OnModuleDestroy {
   onModuleDestroy() {
     if (monitorInterval) clearInterval(monitorInterval);
     monitorInterval = null;
+    idleSchedule = undefined;
   }
 
   @Get()
-  list() {
-    return {
-      products: loadMonitoredProducts(),
-    };
+  @Header('Cache-Control', 'no-store')
+  list(@Query('since') since?: string, @Query('delta') delta?: string) {
+    // Avoid loading and sending every SKU's history on an unchanged dashboard refresh.
+    const revision = getProductsRevision();
+    if (since === revision) return { revision, unchanged: true };
+    const { products, migrated } = readProductStore();
+    if (migrated) return { revision: getProductsRevision(), products };
+    if (delta === '1' && since && latestRevision === revision) {
+      const start = recentChanges.findIndex(entry => entry.before === since);
+      if (start !== -1) {
+        const touched = new Set(recentChanges.slice(start).map(entry => entry.key));
+        const order = products.map(product => product.key);
+        if (new Set(order).size === order.length) {
+          return { revision, order, changed: products.filter(product => touched.has(product.key)) };
+        }
+      }
+    }
+    return { revision, products };
   }
 
   @Get('parse')
+  @Header('Cache-Control', 'no-store')
   async parse(@Query('url') input?: string, @Req() req?: Request) {
+    if (req) validateOrigin(req);
     return this.formatCollection(await this.collect(input, req, true));
+  }
+
+  @Post('parse')
+  @Header('Cache-Control', 'no-store')
+  async add(@Body() body: { url?: string }, @Req() req: Request) {
+    if (typeof body?.url !== 'string') throw new BadRequestException('请粘贴商品链接或分享文案');
+    return this.parse(body.url, req);
   }
 
   private async collect(input?: string, req?: Request, saveOnJdRateLimit = false) {
@@ -515,19 +758,15 @@ export class ProductsController implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private formatCollection({ product, isNew, priceDropped, feishuPushed }: ProductScrapeResult) {
-    const subsidyNote = product.finalPrice === null ? ' ｜ 暂未采到到手价'
-      : product.hasSubsidy ? ` ｜ 国补后到手 ¥${product.finalPrice.toFixed(2)} (${product.subsidyLabel})`
-      : ` ｜ 预估到手 ¥${product.finalPrice.toFixed(2)}`;
+  private formatCollection(result: ProductScrapeResult) {
+    const { product, isNew, priceDropped, feishuPushed } = result;
     return {
       ...product,
       platform: product.platformLabel,
       isNew,
       priceDropped,
       feishuPushed,
-      message: product.priceHistory.length === 0 ? waitingForJdPriceMessage : `${isNew ? '已加入实时监控' : '已刷新最新价格'}：页面标价 ¥${product.pagePrice.toFixed(2)}${
-        product.couponPrice !== null ? ` ｜ 券后 ¥${product.couponPrice.toFixed(2)}` : ''
-      }${subsidyNote}`,
+      message: collectionMessage(result),
     };
   }
 
@@ -573,9 +812,17 @@ export class ProductsController implements OnModuleInit, OnModuleDestroy {
     }
     const { identity, page, access } = verification;
     if (verificationBrowser.isDragging(page, page)) throw new BadRequestException('请先松开鼠标再确定');
-    if (activeScrape || pendingScrape) throw new ServiceUnavailableException('另一项商品正在采集，请稍后再点确定');
+    if (activeScrape || pendingScrape) throw new ServiceUnavailableException({
+      message: '另一项商品正在采集，请稍后再点确定', verificationAvailable: true,
+    });
+    const key = productKey(identity);
+    try {
+      checkCollectionTarget(identity, findProduct(loadMonitoredProducts(), key));
+    } catch (error) {
+      await closeTaobaoVerification(verification);
+      throw error;
+    }
     detachTaobaoVerification(verification);
-    const key = `${identity.platform}:${identity.id}:${identity.skuId || 'default'}`;
     try {
       return this.formatCollection(await startProductScrape(identity, key, { access, resume: verification }));
     } catch (error) {
@@ -589,27 +836,83 @@ export class ProductsController implements OnModuleInit, OnModuleDestroy {
     return { ok: true };
   }
 
-  @Post(':id/refresh')
-  async refreshOne(@Param('id') id: string, @Req() req: Request) {
+  @Post(':id/monitoring')
+  setMonitoring(@Param('id') id: string, @Body() body: { paused?: boolean; expectedCreatedAt?: string }, @Req() req: Request) {
     validateOrigin(req);
+    if (typeof body?.paused !== 'boolean') throw new BadRequestException('请指定是否暂停监控');
     const products = loadMonitoredProducts();
-    const target = products.find(p => p.id === id || p.key === id);
-    if (!target) throw new NotFoundException('未找到该监控商品');
+    const product = requireProduct(products, id, body.expectedCreatedAt);
+    if (Boolean(product.pausedAt) !== body.paused) {
+      if (body.paused) {
+        product.pausedAt = new Date().toISOString();
+        delete product.targetRetryVersion;
+      } else {
+        delete product.pausedAt;
+        delete product.lastCollectionError;
+        if (product.priceHistory.length) product.awaitingRefresh = true;
+      }
+      // Preserve the last observation and the original automatic collection interval.
+      saveMonitoredProducts(products, product.key);
+    }
+    return { product };
+  }
+
+  @Post(':id/target')
+  setTarget(
+    @Param('id') id: string,
+    @Body() body: { targetPrice?: number | null; expectedCreatedAt?: string; expectedTargetPrice?: number | null },
+    @Req() req: Request,
+  ) {
+    validateOrigin(req);
+    const target = body?.targetPrice;
+    if (target !== null && (typeof target !== 'number' || !Number.isFinite(target) ||
+        target <= 0 || target > 99999999.99 || Number(target.toFixed(2)) !== target)) {
+      throw new BadRequestException('目标价须大于 0，最多 8 位整数和 2 位小数');
+    }
+    const products = loadMonitoredProducts();
+    const product = requireProduct(products, id, body.expectedCreatedAt);
+    const previous = product.targetPrice ?? null;
+    if (previous === target) return { product };
+    if (body.expectedTargetPrice !== undefined && body.expectedTargetPrice !== previous) {
+      throw new ConflictException('目标价已在其他页面修改，请先核对最新设置');
+    }
+    delete product.targetRetryVersion;
+    if (target === null) {
+      delete product.targetPrice;
+      delete product.targetReached;
+    } else {
+      product.targetPrice = target;
+      // Saving a preference should not send a notification for an already visible offer.
+      product.targetReached = !product.pausedAt && !product.awaitingRefresh && !product.lastCollectionError && product.inStock &&
+        product.finalPrice !== null && product.finalPrice <= target;
+    }
+    saveMonitoredProducts(products, product.key);
+    return { product };
+  }
+
+  @Post(':id/refresh')
+  async refreshOne(@Param('id') id: string, @Req() req: Request, @Query('expectedCreatedAt') expectedCreatedAt?: string) {
+    validateOrigin(req);
+    const target = requireProduct(loadMonitoredProducts(), id, expectedCreatedAt);
+    if (target.pausedAt) throw new ConflictException('该规格已暂停，请先恢复监控');
+    if (productKey(parseProductUrl(target.canonicalUrl)) !== target.key) {
+      throw new ConflictException('保存的链接与监控规格不符，请检查商品链接');
+    }
     const result = await this.collect(target.canonicalUrl, req);
-    return {
-      ...result,
-      message: result.product.priceHistory.length === 0 ? waitingForJdPriceMessage : `已刷新「${result.product.title.slice(0, 24)}…」${result.product.finalPrice === null
-        ? `页面价格 ¥${result.product.pagePrice.toFixed(2)}，暂未采到到手价`
-        : `最新到手价 ¥${result.product.finalPrice.toFixed(2)}`}`,
-    };
+    return { ...result, message: collectionMessage(result, true) };
   }
 
   @Delete(':id')
-  remove(@Param('id') id: string, @Req() req: Request) {
+  remove(
+    @Param('id') id: string, @Req() req: Request,
+    @Query('expectedCreatedAt') expectedCreatedAt?: string, @Query('compact') compact?: string,
+  ) {
     validateOrigin(req);
     const products = loadMonitoredProducts();
-    const filtered = products.filter(p => p.id !== id && p.key !== id);
-    saveMonitoredProducts(filtered);
+    const target = requireProduct(products, id, expectedCreatedAt);
+    const filtered = products.filter(product => product !== target);
+    saveMonitoredProducts(filtered, target.key);
+    if (compact === '1') return { ok: true, removedKey: target.key };
     return { ok: true, products: filtered, message: '已移除该监控商品' };
   }
 }

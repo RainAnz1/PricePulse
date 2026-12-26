@@ -1,131 +1,71 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { currentOffer, formatPrice, formatSampleTime, isAtHistoricLow, matchesFilter, priceChange, useProductList } from './watchlist';
+import { WatchlistRow } from './WatchlistRow';
+import type { MonitoredProduct, ProductAction, WatchlistFilter } from './watchlist';
+import { PriceTarget } from './PriceTarget';
+import { usePlatformAccount } from './accounts';
+import { AccountPanel } from './AccountPanel';
+import { browserInteractionId, verificationHeaders, verificationBase, RemoteBrowserViewport } from './RemoteBrowserViewport';
 import './style.css';
 
 type NavPage = 'home' | 'sessions' | 'feishu';
 type TimeRangePreset = '3d' | '7d' | '15d' | '30d' | 'custom';
-type WatchlistFilter = 'all' | 'dropped' | 'unchanged' | 'low';
 
-interface PriceHistoryPoint {
-  timestamp: string;
-  pagePrice: number;
-  couponPrice: number | null;
-  subsidyPrice: number | null;
-  finalPrice: number | null;
-  inStock: boolean;
-  note?: string;
-}
-
-interface MonitoredProduct {
-  key: string;
-  platform: 'jd' | 'taobao' | string;
-  platformLabel?: string;
-  id: string;
-  skuId: string | null;
-  canonicalUrl: string;
-  title: string;
-  imageUrl: string;
-  shopName: string;
-  brandName: string;
-  spec: string;
-  inStock: boolean;
-  stockText: string;
-  pagePrice: number;
-  couponPrice: number | null;
-  subsidyPrice: number | null;
-  finalPrice: number | null;
-  coupons: string[];
-  couponDiscount: number;
-  hasSubsidy: boolean;
-  subsidyLabel: string | null;
-  subsidyDiscount: number;
-  allTimeLow: number | null;
-  allTimeLowAt: string | null;
-  allTimeHigh: number | null;
-  initialPrice: number | null;
-  previousFinalPrice: number | null;
-  lastDropAmount: number;
-  priceHistory: PriceHistoryPoint[];
-  createdAt: string;
-  updatedAt: string;
-}
-
-interface PlatformSessionInfo {
-  state: string;
-  nickname?: string;
-  pin?: string;
-  mobile?: string;
-  source?: string;
-  updatedAt?: string;
-  lastKeepAliveAt?: string;
-  keepAliveCount?: number;
-  cookieCount?: number;
-  mobileLoginReady?: boolean;
-  storagePath?: string;
-  message: string;
-}
-
-async function fetchPlatformSessionStatus(platform: 'jd' | 'taobao'): Promise<PlatformSessionInfo> {
-  let response: Response;
-  try {
-    response = await fetch(`/api/sessions/${platform}/status`, {
-      signal: AbortSignal.timeout(platform === 'jd' ? 18000 : 10000),
-    });
-  } catch (error) {
-    if (error instanceof Error && error.name === 'TimeoutError') {
-      throw new Error('检查账号状态超时，请稍后重试');
-    }
-    throw new Error('暂时无法连接 PricePulse 服务器，请稍后重试');
-  }
-  if (!response.ok) {
-    throw new Error(`检查账号状态失败（HTTP ${response.status}）`);
-  }
-  const session = (await response.json().catch(() => null)) as PlatformSessionInfo | null;
-  if (!session || typeof session.state !== 'string') {
-    throw new Error('服务器返回了无法读取的账号状态');
-  }
-  return session;
-}
-
-interface JdQrCodeState {
-  state: string;
-  qrImage?: string;
-  token?: string;
-  code?: number;
-  url?: string;
-  title?: string;
-  screenshot?: string;
-  viewport?: { width: number; height: number };
-  message: string;
-}
-
-interface RemoteBrowserFrame {
-  state: string;
-  frameId?: number;
-  url?: string;
-  title?: string;
-  screenshot?: string;
-  viewport?: { width: number; height: number };
-  message?: string;
-}
-
-interface FeishuConfigState {
-  webhookUrl: string;
-  secret: string;
+interface FeishuOptions {
   enabled: boolean;
   notifyOnPriceDrop: boolean;
   notifyOnDelist: boolean;
   notifyOnSessionExpire: boolean;
-  lastPushAt?: string;
-  lastPushStatus?: 'success' | 'error';
-  lastPushMessage?: string;
 }
 
-function formatPrice(value: number): string {
-  return value.toLocaleString('zh-CN', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+const pushKindLabels = {
+  drop: '降价提醒',
+  target: '目标价提醒',
+  delist: '无货或下架提醒',
+  session: '登录失效提醒',
+  test: '测试卡片',
+};
+
+interface FeishuConfigState extends FeishuOptions {
+  version: string;
+  hasWebhook: boolean;
+  hasSecret: boolean;
+  lastPushAt?: string;
+  lastPushStatus?: 'success' | 'error' | 'unknown';
+  lastPushKind?: keyof typeof pushKindLabels;
+}
+
+interface FeishuChanges extends Partial<FeishuOptions> {
+  webhookUrl?: string;
+  secret?: string;
+  clearWebhook?: boolean;
+  clearSecret?: boolean;
+}
+
+async function readFeishuSettings(response: Response) {
+  const data = await response.json().catch(() => null) as (FeishuConfigState & { message?: string }) | null;
+  if (!response.ok) throw new Error(data?.message || '飞书设置暂时不可用');
+  if (!data || typeof data.version !== 'string' || [data.hasWebhook, data.hasSecret, data.enabled, data.notifyOnPriceDrop,
+    data.notifyOnDelist, data.notifyOnSessionExpire].some(value => typeof value !== 'boolean')) {
+    throw new Error('无法识别飞书设置，请检查服务版本');
+  }
+  return data;
+}
+
+function FeishuPushStatus({ config }: { config: FeishuConfigState }) {
+  const { lastPushAt, lastPushStatus, lastPushKind } = config;
+  if (!lastPushStatus && !lastPushAt) return null;
+  const kind = lastPushKind && Object.hasOwn(pushKindLabels, lastPushKind) ? pushKindLabels[lastPushKind] : '';
+  const time = lastPushAt && Number.isFinite(Date.parse(lastPushAt)) ? new Date(lastPushAt).toLocaleString('zh-CN') : '';
+  return (
+    <div className="apple-callout">
+      最近推送{kind && ` · ${kind}`}{time && ` · ${time}`} ·{' '}
+      {lastPushStatus === 'success' ? <span className="status-text green">发送成功</span>
+        : lastPushStatus === 'error' ? <span className="status-text red">发送失败，请检查机器人地址和签名设置</span>
+          : '结果未确认，请先查看群消息以免重复发送'}
+    </div>
+  );
 }
 
 function toDateInputValue(date: Date): string {
@@ -135,68 +75,81 @@ function toDateInputValue(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
-function isAtHistoricLow(product: MonitoredProduct): boolean {
-  return product.allTimeLow !== null && product.finalPrice !== null && product.finalPrice <= product.allTimeLow;
-}
-
 function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
   const rawPoints = product.priceHistory || [];
+  const coupons = Array.isArray(product.coupons) ? product.coupons : [];
   const hasPrice = rawPoints.length > 0;
-  const totalSaved = product.finalPrice === null ? 0 : Math.max(0, product.pagePrice - product.finalPrice);
+  const offer = currentOffer(product);
+  const totalSaved = offer == null ? 0 : Math.max(0, product.pagePrice - offer);
   const isAtLow = isAtHistoricLow(product);
+  const change = priceChange(product);
 
-  // 走势图与历史价格记录统一的时间区间筛选状态
+  // 预设包含今天。每次同步商品时按本地日历更新，手选日期则固定不动。
   const [preset, setPreset] = useState<TimeRangePreset>('15d');
-  const [startDate, setStartDate] = useState<string>(() =>
-    toDateInputValue(new Date(Date.now() - 15 * 24 * 3600 * 1000)),
-  );
-  const [endDate, setEndDate] = useState<string>(() => toDateInputValue(new Date()));
+  const [customDates, setCustomDates] = useState({ start: '', end: '' });
+  const today = new Date();
+  const from = new Date(today);
+  if (preset !== 'custom') from.setDate(today.getDate() - parseInt(preset, 10) + 1);
+  const startDate = preset === 'custom' ? customDates.start : toDateInputValue(from);
+  const endDate = preset === 'custom' ? customDates.end : toDateInputValue(today);
+  const rangeError = !startDate || !endDate ? '请选择开始日期和结束日期'
+    : startDate > endDate ? '开始日期不能晚于结束日期' : '';
 
   // 历史记录默认只显示 3 条，可按需展开
   const [showAllHistory, setShowAllHistory] = useState(false);
 
-  // 股市级走势图交互状态：滚轮缩放区间 [zoomStartIdx, zoomEndIdx]、悬停十字准星索引、拖拽平移
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [dragStart, setDragStart] = useState<{ clientX: number; range: [number, number] } | null>(null);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const chartBoxRef = useRef<HTMLDivElement | null>(null);
+  const [width, setWidth] = useState(880);
+  const height = Math.min(250, Math.max(180, Math.round(width / 2)));
+  const padLeft = 62;
+  const padRight = 24;
+  const padTop = 28;
+  const padBottom = 36;
+  const plotW = width - padLeft - padRight;
+  const plotH = height - padTop - padBottom;
 
-  // 切换预设天数 (3天 / 7天 / 15天 / 30天) 时同步更新起止日期输入框
+  // 根据面板实际宽度绘图，避免在手机上把坐标文字一起缩小。
+  useEffect(() => {
+    const el = chartBoxRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width > 0) setWidth(Math.max(220, Math.round(entry.contentRect.width)));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   function applyPreset(nextPreset: Exclude<TimeRangePreset, 'custom'>) {
     setPreset(nextPreset);
-    const daysMap: Record<Exclude<TimeRangePreset, 'custom'>, number> = {
-      '3d': 3,
-      '7d': 7,
-      '15d': 15,
-      '30d': 30,
-    };
-    const days = daysMap[nextPreset];
-    const now = new Date();
-    const from = new Date(now.getTime() - days * 24 * 3600 * 1000);
-    setStartDate(toDateInputValue(from));
-    setEndDate(toDateInputValue(now));
     setZoomRange(null);
     setHoverIdx(null);
   }
 
   // 根据选定的时间区间过滤价格采样点（同时作用于上方走势图与下方历史价格表）
   const filteredPoints = useMemo(() => {
-    if (rawPoints.length === 0) return [];
-    const startMs = startDate ? new Date(`${startDate}T00:00:00`).getTime() : 0;
-    const endMs = endDate ? new Date(`${endDate}T23:59:59.999`).getTime() : Number.MAX_SAFE_INTEGER;
+    if (rangeError || rawPoints.length === 0) return [];
+    const startMs = new Date(`${startDate}T00:00:00`).getTime();
+    const endMs = new Date(`${endDate}T23:59:59.999`).getTime();
 
     return rawPoints.filter(pt => {
       const t = new Date(pt.timestamp).getTime();
       return t >= startMs && t <= endMs;
     });
-  }, [rawPoints, startDate, endDate]);
+  }, [rawPoints, startDate, endDate, rangeError]);
 
-  // 当商品或时间筛选变化时重置滚轮缩放
+  // 保留期滚动后索引可能对应不同记录，不能再沿用旧的选中点。
   useEffect(() => {
     setZoomRange(null);
     setHoverIdx(null);
+    setDragStart(null);
+  }, [product.key, startDate, endDate, filteredPoints[0]?.timestamp]);
+
+  useEffect(() => {
     setShowAllHistory(false);
   }, [product.key, startDate, endDate]);
 
@@ -223,34 +176,34 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
       ? Number(((filteredPoints.length - 1) / Math.max(1, activeRange[1] - activeRange[0])).toFixed(1))
       : 1;
 
-  // 绑定原生非被动滚轮事件：鼠标放在走势图上直接滚轮放大缩小，不触发页面滚动
+  // 普通滚轮仍滚动页面。部分浏览器在按下 Shift 时使用横向滚轮分量。
   useEffect(() => {
-    const el = chartBoxRef.current;
+    const el = svgRef.current;
     if (!el) return;
 
     const handleWheel = (e: WheelEvent) => {
-      if (filteredPoints.length <= 2) return;
+      const delta = e.deltaY || e.deltaX;
+      if (!e.shiftKey || e.ctrlKey || e.metaKey || !delta || filteredPoints.length <= 2) return;
       e.preventDefault();
 
-      const svgEl = svgRef.current;
-      let cursorRatio = 0.5;
-      if (svgEl) {
-        const rect = svgEl.getBoundingClientRect();
-        cursorRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-      }
+      const rect = el.getBoundingClientRect();
+      const cursorX = (e.clientX - rect.left) * width / Math.max(1, rect.width);
+      const cursorRatio = Math.max(0, Math.min(1, (cursorX - padLeft) / plotW));
 
       const total = filteredPoints.length;
       const curStart = activeRange[0];
       const curEnd = activeRange[1];
       const curSpan = curEnd - curStart;
 
-      // deltaY < 0 为向上滚轮（放大），deltaY > 0 为向下滚轮（缩小）
-      const zoomIn = e.deltaY < 0;
+      const zoomIn = delta < 0;
       const deltaSpan = Math.max(1, Math.round(curSpan * 0.22));
       const nextSpan = zoomIn
-        ? Math.max(2, curSpan - deltaSpan)
+        ? Math.max(1, curSpan - deltaSpan)
         : Math.min(total - 1, curSpan + deltaSpan);
 
+      if (nextSpan === curSpan) return;
+      setHoverIdx(null);
+      setDragStart(null);
       if (nextSpan >= total - 1) {
         setZoomRange(null);
         return;
@@ -270,96 +223,120 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
       }
 
       setZoomRange([nextStart, nextEnd]);
-      setHoverIdx(null);
     };
 
     el.addEventListener('wheel', handleWheel, { passive: false });
     return () => el.removeEventListener('wheel', handleWheel);
-  }, [filteredPoints.length, activeRange]);
+  }, [filteredPoints.length, activeRange, width, plotW]);
 
-  const width = 880;
-  const height = 250;
-  const padLeft = 62;
-  const padRight = 24;
-  const padTop = 28;
-  const padBottom = 36;
-  const plotW = width - padLeft - padRight;
-  const plotH = height - padTop - padBottom;
+  // 指针移动只更新读数，采样区间和图表尺寸不变时复用路径。
+  const {
+    yMin, yMax, finalCoords, pageCoords, finalPath, pagePath, areaPath, rangeLow, lowY, firstQuoteIndex, hasGap,
+  } = useMemo(() => {
+    const quotes = visiblePoints.flatMap(p => p.inStock && p.finalPrice !== null ? [p.finalPrice] : []);
+    const rangeLow = quotes.length > 1 ? Math.min(...quotes) : null;
+    const allValues = [...quotes, ...visiblePoints.map(p => p.pagePrice)];
+    const minVal = allValues.length ? Math.min(...allValues) : 0;
+    const maxVal = Math.max(0, ...allValues);
+    const span = Math.max(10, maxVal - minVal);
+    const yMin = Math.max(0, Math.floor(minVal - span * 0.2));
+    const yMax = Math.ceil(maxVal + span * 0.2);
+    const getX = (idx: number) =>
+      visiblePoints.length <= 1 ? padLeft + plotW / 2 : padLeft + (idx / (visiblePoints.length - 1)) * plotW;
+    const getY = (val: number) => padTop + plotH - ((val - yMin) / Math.max(1, yMax - yMin)) * plotH;
 
-  const allValues = visiblePoints.flatMap(p => p.finalPrice === null ? [p.pagePrice] : [p.finalPrice, p.pagePrice]);
-  const minVal = allValues.length ? Math.min(...allValues, product.allTimeLow ?? Infinity) : 0;
-  const maxVal = Math.max(0, ...allValues);
-  const span = Math.max(10, maxVal - minVal);
-  const yMin = Math.max(0, Math.floor(minVal - span * 0.2));
-  const yMax = Math.ceil(maxVal + span * 0.2);
+    const pageCoords = visiblePoints.map((point, i) => ({
+      x: getX(i), y: getY(point.pagePrice), point,
+      gapBefore: i > 0 && Date.parse(point.timestamp) - Date.parse(visiblePoints[i - 1].timestamp) > 3 * 60 * 60 * 1000,
+    }));
+    const hasGap = pageCoords.some(c => c.gapBefore);
+    const finalCoords = pageCoords.map(({ x, point }) =>
+      point.inStock && point.finalPrice !== null ? { x, y: getY(point.finalPrice) } : null);
+    const firstQuoteIndex = finalCoords.findIndex(Boolean);
+    const finalPath = finalCoords.map((c, i) => c
+      ? `${finalCoords[i - 1] && !pageCoords[i].gapBefore ? 'L' : 'M'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}` : '').join(' ');
+    const pagePath = pageCoords.map((c, i) =>
+      `${i === 0 || c.gapBefore ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(' ');
+    const areaPath = pageCoords.length > 1 && !hasGap && finalCoords.every(Boolean)
+      ? `${finalPath} L ${pageCoords.at(-1)!.x.toFixed(1)} ${padTop + plotH} L ${pageCoords[0].x.toFixed(1)} ${padTop + plotH} Z`
+      : '';
+    const lowY = rangeLow === null ? null : getY(rangeLow);
+    return { yMin, yMax, finalCoords, pageCoords, finalPath, pagePath, areaPath, rangeLow, lowY, firstQuoteIndex, hasGap };
+  }, [visiblePoints, plotW, plotH]);
 
-  const getX = (idx: number) =>
-    visiblePoints.length <= 1 ? padLeft + plotW / 2 : padLeft + (idx / (visiblePoints.length - 1)) * plotW;
-  const getY = (val: number) => padTop + plotH - ((val - yMin) / Math.max(1, yMax - yMin)) * plotH;
-
-  const finalCoords = visiblePoints.map((p, i) => p.finalPrice === null ? null : { x: getX(i), y: getY(p.finalPrice) });
-  const pageCoords = visiblePoints.map((p, i) => ({ x: getX(i), y: getY(p.pagePrice), point: p }));
-
-  const finalPath = finalCoords.map((c, i) => c ? `${finalCoords[i - 1] ? 'L' : 'M'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}` : '').join(' ');
-  const pagePath = pageCoords.map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(' ');
-  const areaPath = pageCoords.length > 0 && finalCoords.every(Boolean)
-    ? `${finalPath} L ${pageCoords.at(-1)!.x.toFixed(1)} ${padTop + plotH} L ${pageCoords[0].x.toFixed(1)} ${padTop + plotH} Z`
-    : '';
-  const lowY = product.allTimeLow === null ? null : getY(product.allTimeLow);
-
-  // 鼠标在图表上移动时计算最近的采样点索引 + 拖拽平移
-  function handleMouseMove(e: React.MouseEvent<SVGSVGElement>) {
-    const svgEl = svgRef.current;
-    if (!svgEl || visiblePoints.length === 0) return;
-    const rect = svgEl.getBoundingClientRect();
+  function inspectPoint(e: React.PointerEvent<SVGSVGElement>) {
+    if (!e.isPrimary || visiblePoints.length <= 1) return;
+    const rect = e.currentTarget.getBoundingClientRect();
 
     if (dragStart && isZoomed) {
-      const dxRatio = (e.clientX - dragStart.clientX) / Math.max(1, rect.width);
+      const dxRatio = (e.clientX - dragStart.clientX) * width / Math.max(1, rect.width) / plotW;
       const spanCount = dragStart.range[1] - dragStart.range[0];
       const shift = Math.round(-dxRatio * spanCount);
       const total = filteredPoints.length;
-      let nextStart = Math.max(0, Math.min(total - 1 - spanCount, dragStart.range[0] + shift));
-      let nextEnd = nextStart + spanCount;
-      setZoomRange([nextStart, nextEnd]);
+      const nextStart = Math.max(0, Math.min(total - 1 - spanCount, dragStart.range[0] + shift));
+      setZoomRange([nextStart, nextStart + spanCount]);
       return;
     }
 
     const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * width;
     const clampedX = Math.max(padLeft, Math.min(width - padRight, relX));
-    if (visiblePoints.length === 1) {
-      setHoverIdx(0);
-      return;
-    }
     const ratio = (clampedX - padLeft) / plotW;
     const idx = Math.max(0, Math.min(visiblePoints.length - 1, Math.round(ratio * (visiblePoints.length - 1))));
     setHoverIdx(idx);
   }
 
-  function handleMouseDown(e: React.MouseEvent<SVGSVGElement>) {
-    if (!isZoomed) return;
+  function startInspection(e: React.PointerEvent<SVGSVGElement>) {
+    if (!e.isPrimary || e.button !== 0) return;
+    if (e.pointerType !== 'mouse' || !isZoomed) {
+      inspectPoint(e);
+      return;
+    }
+    setHoverIdx(null);
     setDragStart({ clientX: e.clientX, range: activeRange });
   }
 
-  function handleMouseUpOrLeave() {
+  function endInspection(e: React.PointerEvent<SVGSVGElement>) {
     setDragStart(null);
-    setHoverIdx(null);
+    // 手指离开时保留选中的价格，方便读数。上下滚动导致取消时清除。
+    if (e.pointerType === 'mouse' || e.type === 'pointercancel') setHoverIdx(null);
   }
 
   const activeHoverCoord = hoverIdx === null ? pageCoords.at(-1) : pageCoords[hoverIdx];
   const activeFinalCoord = hoverIdx === null ? undefined : finalCoords[hoverIdx];
-  const activeFinalPrice = hoverIdx === null ? product.finalPrice : activeHoverCoord?.point.finalPrice ?? null;
-  const firstFinalPrice = visiblePoints.find(point => point.finalPrice !== null)?.finalPrice ?? null;
-  const deltaFromStart = activeFinalPrice !== null && firstFinalPrice !== null
+  const activeFinalPrice = activeHoverCoord?.point.finalPrice ?? null;
+  const firstFinalPrice = visiblePoints[firstQuoteIndex]?.finalPrice ?? null;
+  const deltaFromStart = activeHoverCoord?.point.inStock && activeFinalPrice !== null && firstFinalPrice !== null &&
+    (hoverIdx ?? visiblePoints.length - 1) > firstQuoteIndex
     ? Number((activeFinalPrice - firstFinalPrice).toFixed(2)) : null;
   const deltaPercent = deltaFromStart !== null && firstFinalPrice
     ? ((deltaFromStart / firstFinalPrice) * 100).toFixed(2) : '0.00';
 
-  // 下方历史记录表数据（与走势图共享同一时间筛选，默认只保留最新 3 条）
-  const reversedHistory = useMemo(() => [...filteredPoints].reverse(), [filteredPoints]);
-  const displayedHistory = showAllHistory ? reversedHistory : reversedHistory.slice(0, 3);
+  // 展开后也不随图表指针移动重复格式化整张表。
+  const historyRows = useMemo(() => {
+    const points = showAllHistory ? [...filteredPoints] : filteredPoints.slice(-3);
+    return points.reverse().map(pt => (
+      <tr key={pt.timestamp}>
+        <td className="sf-mono">{formatSampleTime(Date.parse(pt.timestamp))}</td>
+        <td className={`num sf-mono${pt.inStock ? ' price-highlight' : ''}`}>{pt.finalPrice === null ? '—' : `¥${formatPrice(pt.finalPrice)}`}</td>
+        <td className="num sf-mono">¥{formatPrice(pt.pagePrice)}</td>
+        <td className="num sf-mono">{pt.couponPrice != null ? `¥${formatPrice(pt.couponPrice)}` : '—'}</td>
+        <td className="num sf-mono">{pt.subsidyPrice != null ? `¥${formatPrice(pt.subsidyPrice)}` : '—'}</td>
+        <td>
+          <span className={pt.inStock ? 'status-text green' : 'status-text red'}>
+            {pt.stockText || (pt.inStock ? '在售' : '无货')}
+          </span>
+        </td>
+        <td className="secondary-text">{pt.note || '—'}</td>
+      </tr>
+    ));
+  }, [filteredPoints, showAllHistory]);
 
-  // 控制 X 轴底部显示的刻度密度，避免重叠
-  const xTickStep = Math.max(1, Math.ceil(visiblePoints.length / 6));
+  const lastIndex = visiblePoints.length - 1;
+  const tickCount = Math.min(visiblePoints.length, 7, Math.floor(plotW / 65) + 1);
+  const tickIndexes = new Set(Array.from({ length: tickCount }, (_, i) =>
+    Math.round(i * lastIndex / Math.max(1, tickCount - 1))));
+  const sameDay = visiblePoints.length > 0 &&
+    toDateInputValue(new Date(visiblePoints[0].timestamp)) === toDateInputValue(new Date(visiblePoints[lastIndex].timestamp));
 
   return (
     <div className="detail-stack">
@@ -367,11 +344,25 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
       <div className="apple-metrics-grid">
         <div className="apple-metric-tile featured">
           <div className="tile-top">
-            <span>预估到手价</span>
+            <span>{hasPrice && !product.inStock ? '无货时报价' :
+              product.pausedAt || product.awaitingRefresh || product.lastCollectionError ? '上次到手价' : '预估到手价'}</span>
             {isAtLow && <span className="apple-badge blue">当前史低</span>}
           </div>
-          <div className="tile-price">{product.finalPrice === null ? '待采集' : `¥${formatPrice(product.finalPrice)}`}</div>
-          {product.finalPrice !== null && <div className="tile-caption">较页面标价立省 ¥{formatPrice(totalSaved)}</div>}
+          <div className="tile-price">{product.finalPrice === null ? (hasPrice ? '未采到' : '待采集') : `¥${formatPrice(product.finalPrice)}`}</div>
+          {change !== null ? (
+            <div className={`tile-caption status-text ${change < 0 ? 'green' : change > 0 ? 'red' : ''}`}>
+              {change === 0 ? '与上次到手价持平' : `较上次${change < 0 ? '降' : '涨'} ¥${formatPrice(Math.abs(change))}`}
+            </div>
+          ) : product.previousFinalPrice != null && product.finalPrice === null ? (
+            <div className="tile-caption">上次到手价 ¥{formatPrice(product.previousFinalPrice)}</div>
+          ) : offer != null && product.previousFinalPrice == null && (
+            <div className="tile-caption">首次记录到手价</div>
+          )}
+          {product.allTimeLow != null && product.previousFinalPrice != null && (
+            <div className="tile-caption">监控最低 ¥{formatPrice(product.allTimeLow)}
+              {product.allTimeLowAt && ` · ${new Date(product.allTimeLowAt).toLocaleDateString('zh-CN')}`}
+            </div>
+          )}
         </div>
 
         <div className="apple-metric-tile">
@@ -379,36 +370,36 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
             <span>页面参考价</span>
           </div>
           <div className="tile-price-sm">{hasPrice ? `¥${formatPrice(product.pagePrice)}` : '待采集'}</div>
-          <div className="tile-caption">
-            {product.allTimeLow !== null ? `到手史低 ¥${formatPrice(product.allTimeLow)}` : '到手史低待采集'}
-            {product.allTimeHigh !== null && ` · 标价最高 ¥${formatPrice(product.allTimeHigh)}`}
-          </div>
+          {totalSaved > 0 && <div className="tile-caption">到手比标价省 ¥{formatPrice(totalSaved)}</div>}
+          {product.allTimeHigh != null && rawPoints.length > 1 && (
+            <div className="tile-caption">监控最高标价 ¥{formatPrice(product.allTimeHigh)}</div>
+          )}
         </div>
 
         <div className="apple-metric-tile">
           <div className="tile-top">
-            <span>商品优惠</span>
-            {hasPrice && product.couponDiscount > 0 && <span className="apple-badge neutral">-¥{product.couponDiscount}</span>}
+            <span>{product.couponPrice != null ? '券后价' : '商品优惠'}</span>
+            {hasPrice && product.couponDiscount > 0 && <span className="apple-badge neutral">-¥{formatPrice(product.couponDiscount)}</span>}
           </div>
-          {(product.couponPrice !== null || product.coupons.length === 0) && (
+          {(product.couponPrice != null || coupons.length === 0) && (
             <div className="tile-price-sm">
-              {product.couponPrice !== null ? `¥${formatPrice(product.couponPrice)}` : '待采集'}
+              {product.couponPrice != null ? `¥${formatPrice(product.couponPrice)}` : hasPrice ? '暂未检出' : '待采集'}
             </div>
           )}
-          {product.coupons.map(promotion => (
+          {coupons.map(promotion => (
             <div key={promotion} className="tile-caption">{promotion}</div>
           ))}
         </div>
 
         <div className="apple-metric-tile">
           <div className="tile-top">
-            <span>国家补贴（国补）</span>
-            {product.hasSubsidy && product.subsidyDiscount > 0 && <span className="apple-badge green">-¥{product.subsidyDiscount}</span>}
+            <span>国补后价格</span>
+            {product.hasSubsidy && product.subsidyDiscount > 0 && <span className="apple-badge green">-¥{formatPrice(product.subsidyDiscount)}</span>}
           </div>
           <div className="tile-price-sm">
-            {product.hasSubsidy && product.subsidyPrice !== null
+            {product.hasSubsidy && product.subsidyPrice != null
               ? `¥${formatPrice(product.subsidyPrice)}`
-              : product.finalPrice !== null ? '暂未检出' : '待采集'}
+              : hasPrice ? '暂未检出' : '待采集'}
           </div>
           {product.subsidyLabel && <div className="tile-caption">{product.subsidyLabel}</div>}
         </div>
@@ -426,6 +417,7 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
                   key={key}
                   type="button"
                   className={preset === key ? 'active' : ''}
+                  aria-pressed={preset === key}
                   onClick={() => applyPreset(key)}
                 >
                   {labelMap[key]}
@@ -436,102 +428,117 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
         </div>
 
         <div className="filter-right">
-          <label className="date-range-picker">
+          <div className="date-range-picker">
             <span>自定义区间</span>
             <input
               type="date"
+              aria-label="开始日期"
+              aria-invalid={Boolean(rangeError)}
               value={startDate}
               onChange={e => {
                 setPreset('custom');
-                setStartDate(e.target.value);
+                setCustomDates({ start: e.target.value, end: endDate });
               }}
             />
             <span className="range-to">至</span>
             <input
               type="date"
+              aria-label="结束日期"
+              aria-invalid={Boolean(rangeError)}
               value={endDate}
               onChange={e => {
                 setPreset('custom');
-                setEndDate(e.target.value);
+                setCustomDates({ start: startDate, end: e.target.value });
               }}
             />
-          </label>
+          </div>
         </div>
       </div>
 
-      {/* Apple Stocks 股市级交互式价格走势图（支持鼠标移上去看盘 + 滚轮缩放 + 拖拽平移） */}
       <div className="apple-chart-block" ref={chartBoxRef}>
-        {/* 股市实时盯盘 HUD 表头：鼠标悬停时动态显示指针所在时刻的各项价格与涨跌幅 */}
-        <div className="stocks-hud-bar">
+        {activeHoverCoord && <div className="stocks-hud-bar">
           <div className="hud-primary">
-            <span className="hud-tag">{hoverIdx !== null ? '指针盯盘价' : '最新到手价'}</span>
+            <span className="hud-tag">{!activeHoverCoord.point.inStock ? '无货时报价' : hoverIdx !== null ? '选中到手价' : '区间末次到手价'}</span>
             <strong className="sf-mono hud-price">
-              {activeFinalPrice === null ? '待采集' : `¥${formatPrice(activeFinalPrice)}`}
+              {activeFinalPrice === null ? '未采到' : `¥${formatPrice(activeFinalPrice)}`}
             </strong>
-            {deltaFromStart !== null && <span className={`sf-mono hud-delta ${deltaFromStart <= 0 ? 'down' : 'up'}`}>
-              {deltaFromStart > 0 ? `+¥${formatPrice(deltaFromStart)}` : `¥${formatPrice(deltaFromStart)}`} (
-              {deltaFromStart > 0 ? `+${deltaPercent}%` : `${deltaPercent}%`})
+            {deltaFromStart !== null && <span className={`sf-mono hud-delta ${deltaFromStart < 0 ? 'down' : deltaFromStart > 0 ? 'up' : ''}`}>
+              {deltaFromStart === 0 ? '与区间首价持平' :
+                `较区间首价${deltaFromStart > 0 ? '涨' : '降'} ¥${formatPrice(Math.abs(deltaFromStart))} (${deltaFromStart > 0 ? '+' : ''}${deltaPercent}%)`}
             </span>}
           </div>
 
-          {activeHoverCoord && (
-            <div className="hud-meta sf-mono">
-              <span>
-                时间：{new Date(activeHoverCoord.point.timestamp).toLocaleString('zh-CN', {
-                  month: '2-digit',
-                  day: '2-digit',
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
-              </span>
-              <span>标价：¥{formatPrice(activeHoverCoord.point.pagePrice)}</span>
-              {activeHoverCoord.point.couponPrice !== null && (
-                <span>券后：¥{formatPrice(activeHoverCoord.point.couponPrice)}</span>
-              )}
-              {activeHoverCoord.point.subsidyPrice !== null && (
-                <span>国补：¥{formatPrice(activeHoverCoord.point.subsidyPrice)}</span>
-              )}
-            </div>
-          )}
+          <div className="hud-meta sf-mono">
+            <span>
+              {new Date(activeHoverCoord.point.timestamp).toLocaleString('zh-CN', {
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+              })}
+            </span>
+            <span>标价 ¥{formatPrice(activeHoverCoord.point.pagePrice)}</span>
+            {!activeHoverCoord.point.inStock && <span className="status-text red">当时无货</span>}
+            {activeHoverCoord.point.couponPrice != null && (
+              <span>券后 ¥{formatPrice(activeHoverCoord.point.couponPrice)}</span>
+            )}
+            {activeHoverCoord.point.subsidyPrice != null && (
+              <span>国补后 ¥{formatPrice(activeHoverCoord.point.subsidyPrice)}</span>
+            )}
+          </div>
 
-          <div className="hud-controls">
-            <span className="zoom-tip">
-              {isZoomed ? `已缩放 ${zoomFactor}x（可按住左右拖拽）` : '鼠标移入看盘 · 滚轮放大缩小'}
+          {visiblePoints.length > 1 && <div className="hud-controls">
+            {filteredPoints.length > 2 && <span className="zoom-tip">
+              {isZoomed ? `已放大 ${zoomFactor} 倍，拖动平移` : 'Shift + 滚轮缩放'}
+            </span>}
+            <span className="touch-tip">
+              {hoverIdx === null ? '轻触或左右滑动查看价格' : (
+                <button type="button" className="reset-zoom-btn" onClick={() => setHoverIdx(null)}>回到区间末次</button>
+              )}
             </span>
             {isZoomed && (
-              <button type="button" className="reset-zoom-btn" onClick={() => setZoomRange(null)}>
+              <button type="button" className="reset-zoom-btn" onClick={() => {
+                setZoomRange(null);
+                setHoverIdx(null);
+              }}>
                 重置缩放
               </button>
             )}
-          </div>
-        </div>
+          </div>}
+        </div>}
 
-        <div className="block-header">
+        {visiblePoints.length > 0 && <div className="block-header">
           <div className="apple-legend">
-            <span>
-              <i className="legend-indicator blue" /> 到手价（含券与国补）
-            </span>
+            {firstQuoteIndex >= 0 && <span>
+              <i className="legend-indicator blue" /> 有货到手价
+            </span>}
             <span>
               <i className="legend-indicator gray" /> 页面参考价
             </span>
-            {product.allTimeLow !== null && <span>
-              <i className="legend-indicator green" /> 史低基准线 (¥{formatPrice(product.allTimeLow)})
+            {rangeLow !== null && <span>
+              <i className="legend-indicator green" /> 区间最低到手价 ¥{formatPrice(rangeLow)}
             </span>}
           </div>
           <span className="block-sub">
-            当前视图：{visiblePoints.length} / {filteredPoints.length} 个采样点
+            {isZoomed ? `显示 ${visiblePoints.length} / ${filteredPoints.length} 条` : `共 ${filteredPoints.length} 条记录`}
+            {visiblePoints.length > 1 && ' · 按采集顺序等距排列'}
+            {hasGap && ' · 间隔超过 3 小时处断线'}
           </span>
-        </div>
+        </div>}
 
         <div className="stocks-svg-stage">
           {visiblePoints.length > 0 ? <svg
             ref={svgRef}
             viewBox={`0 0 ${width} ${height}`}
             className={`apple-chart-svg ${isZoomed ? 'grab-cursor' : 'crosshair-cursor'}`}
-            onMouseMove={handleMouseMove}
-            onMouseDown={handleMouseDown}
-            onMouseUp={handleMouseUpOrLeave}
-            onMouseLeave={handleMouseUpOrLeave}
+            role="img"
+            aria-label="价格走势，详细数据见下方历史价格记录"
+            onPointerMove={inspectPoint}
+            onPointerDown={startInspection}
+            onPointerUp={endInspection}
+            onPointerLeave={endInspection}
+            onPointerCancel={endInspection}
           >
             <defs>
               <linearGradient id="appleBlueFill" x1="0" y1="0" x2="0" y2="1">
@@ -542,7 +549,7 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
 
             {[0, 0.25, 0.5, 0.75, 1].map((ratio, idx) => {
               const y = padTop + ratio * plotH;
-              const labelVal = Math.round(yMax - ratio * (yMax - yMin));
+              const labelVal = Number((yMax - ratio * (yMax - yMin)).toFixed(2));
               return (
                 <g key={idx}>
                   <line x1={padLeft} y1={y} x2={width - padRight} y2={y} className="apple-grid-line" />
@@ -562,9 +569,15 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
             {pageCoords.map((c, idx) => {
               const final = finalCoords[idx];
               const isHovered = hoverIdx === idx;
-              const showTick = idx % xTickStep === 0 || idx === pageCoords.length - 1;
+              const showTick = tickIndexes.has(idx);
+              const isolated = final && !finalCoords[idx - 1] && !finalCoords[idx + 1];
+              const atGap = c.gapBefore || pageCoords[idx + 1]?.gapBefore;
+              if (visiblePoints.length > plotW / 8 && !isHovered && !showTick && !isolated && !atGap) return null;
               return (
                 <g key={idx}>
+                  {(visiblePoints.length === 1 || atGap) && final && final.y !== c.y && (
+                    <circle cx={c.x} cy={c.y} r="3.2" className="apple-page-dot-active" />
+                  )}
                   <circle
                     cx={c.x}
                     cy={final?.y ?? c.y}
@@ -573,10 +586,9 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
                   />
                   {showTick && (
                     <text x={c.x} y={height - 10} textAnchor="middle" className="apple-axis-label">
-                      {new Date(c.point.timestamp).toLocaleDateString('zh-CN', {
-                        month: '2-digit',
-                        day: '2-digit',
-                      })}
+                      {sameDay
+                        ? new Date(c.point.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+                        : new Date(c.point.timestamp).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })}
                     </text>
                   )}
                 </g>
@@ -608,15 +620,28 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
               </g>
             )}
           </svg> : (
-            <div className="apple-empty large">所选时间范围内暂无真实采集记录</div>
+            <div className="chart-empty" role="status">
+              {rangeError || (rawPoints.length === 0
+                ? '首次采集成功后，这里会显示价格走势和历史记录'
+                : '所选日期内没有采集记录，请调整时间范围')}
+              {!rangeError && rawPoints.length > 0 && (
+                <button type="button" className="table-toggle-btn" onClick={() => {
+                  setCustomDates({
+                    start: toDateInputValue(new Date(rawPoints[0].timestamp)),
+                    end: toDateInputValue(new Date(rawPoints[rawPoints.length - 1].timestamp)),
+                  });
+                  setPreset('custom');
+                }}>查看全部记录</button>
+              )}
+            </div>
           )}
 
           {/* 悬停浮动详情气泡 */}
-          {hoverIdx !== null && activeHoverCoord && (
+          {hoverIdx !== null && activeHoverCoord && width >= 450 && (
             <div
               className="stocks-floating-tooltip"
               style={{
-                left: `${Math.min(78, Math.max(10, ((activeHoverCoord.x - padLeft) / plotW) * 100))}%`,
+                left: `${Math.min(width - 100, Math.max(100, activeHoverCoord.x))}px`,
               }}
             >
               <div className="tooltip-time sf-mono">
@@ -629,482 +654,74 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
                 })}
               </div>
               <div className="tooltip-row">
-                <span>最优到手价</span>
-                <strong className="sf-mono blue-text">{activeFinalPrice === null ? '待采集' : `¥${formatPrice(activeFinalPrice)}`}</strong>
+                <span>{activeHoverCoord.point.inStock ? '到手价' : '无货时报价'}</span>
+                <strong className="sf-mono blue-text">{activeFinalPrice === null ? '未采到' : `¥${formatPrice(activeFinalPrice)}`}</strong>
               </div>
               <div className="tooltip-row">
                 <span>页面标价</span>
                 <span className="sf-mono">¥{formatPrice(activeHoverCoord.point.pagePrice)}</span>
               </div>
-              {activeHoverCoord.point.couponPrice !== null && (
+              {activeHoverCoord.point.couponPrice != null && (
                 <div className="tooltip-row">
                   <span>券后价</span>
                   <span className="sf-mono">¥{formatPrice(activeHoverCoord.point.couponPrice)}</span>
                 </div>
               )}
-              {activeHoverCoord.point.subsidyPrice !== null && (
+              {activeHoverCoord.point.subsidyPrice != null && (
                 <div className="tooltip-row">
                   <span>国补到手</span>
                   <span className="sf-mono green-text">¥{formatPrice(activeHoverCoord.point.subsidyPrice)}</span>
                 </div>
               )}
-              <div className="tooltip-note">{activeHoverCoord.point.note || '定时价格巡检'}</div>
+              {activeHoverCoord.point.note && <div className="tooltip-note">{activeHoverCoord.point.note}</div>}
             </div>
           )}
         </div>
       </div>
 
       {/* 历史价格采集记录表（与上方走势图共用时间筛选，默认只保留最新 3 条） */}
-      <div className="apple-table-block">
+      {filteredPoints.length > 0 && <div className="apple-table-block">
         <div className="block-header">
           <div>
             <span className="block-title">历史价格记录</span>
-            <span className="block-sub-inline">
-              （与上方时间区间同步：当前区间共 {reversedHistory.length} 条，默认仅显示最新 3 条）
-            </span>
+            <span className="block-sub-inline">所选日期内共 {filteredPoints.length} 条</span>
           </div>
-          {reversedHistory.length > 3 && (
+          {filteredPoints.length > 3 && (
             <button
               type="button"
               className="table-toggle-btn"
+              aria-expanded={showAllHistory}
               onClick={() => setShowAllHistory(prev => !prev)}
             >
-              {showAllHistory ? '收起（仅显示 3 条）' : `展开全部 ${reversedHistory.length} 条`}
+              {showAllHistory ? '只看最近 3 条' : '展开全部'}
             </button>
           )}
         </div>
-        <div className="apple-table-wrap">
-          <table className="apple-table">
+        <div className="apple-table-wrap" key={`${product.key}-${startDate}-${endDate}`}
+          tabIndex={0} role="region" aria-label="历史价格记录，可用方向键滚动">
+          <table className="apple-table" aria-label="历史价格记录">
             <thead>
               <tr>
                 <th>采集时间</th>
+                <th className="num">到手价</th>
                 <th className="num">页面标价</th>
                 <th className="num">券后价</th>
-                <th className="num">国补后价格</th>
-                <th className="num">最优到手价</th>
+                <th className="num">国补后价</th>
                 <th>库存状态</th>
                 <th>备注</th>
               </tr>
             </thead>
-            <tbody>
-              {displayedHistory.length === 0 && <tr><td colSpan={7}>所选时间范围内暂无真实采集记录</td></tr>}
-              {displayedHistory.map((pt, idx) => (
-                <tr key={idx}>
-                  <td className="sf-mono">{new Date(pt.timestamp).toLocaleString('zh-CN')}</td>
-                  <td className="num sf-mono">¥{formatPrice(pt.pagePrice)}</td>
-                  <td className="num sf-mono">{pt.couponPrice !== null ? `¥${formatPrice(pt.couponPrice)}` : '—'}</td>
-                  <td className="num sf-mono">{pt.subsidyPrice !== null ? `¥${formatPrice(pt.subsidyPrice)}` : '—'}</td>
-                  <td className="num sf-mono price-highlight">{pt.finalPrice === null ? '—' : `¥${formatPrice(pt.finalPrice)}`}</td>
-                  <td>
-                    <span className={pt.inStock ? 'status-text green' : 'status-text red'}>
-                      {pt.inStock ? '现货' : '无货'}
-                    </span>
-                  </td>
-                  <td className="secondary-text">{pt.note || '定时巡检'}</td>
-                </tr>
-              ))}
-            </tbody>
+            <tbody>{historyRows}</tbody>
           </table>
         </div>
-      </div>
-    </div>
-  );
-}
-
-type RemotePoint = { x: number; y: number };
-type RemotePointerEnd = ({ type: 'up' } & RemotePoint) | { type: 'cancel' };
-type RemotePointerEvent = RemotePointerEnd | ({ type: 'down' } & RemotePoint) | { type: 'move'; points: RemotePoint[] };
-
-const verificationBase = '/api/products/verification';
-
-function browserInteractionId() {
-  return Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16).padStart(8, '0')).join('');
-}
-
-function verificationHeaders(token: string) {
-  return { 'X-PricePulse-Verification-Token': token };
-}
-
-interface RemotePointerInteraction {
-  id: string;
-  browserPointerId: number;
-  start: RemotePoint;
-  started: boolean;
-  sending: boolean;
-  moves: RemotePoint[];
-  end?: RemotePointerEnd;
-}
-
-function RemoteBrowserViewport({
-  platform,
-  initialFrame,
-  onLoggedIn,
-  onMessage,
-  verificationToken,
-  jdMobile = false,
-}: {
-  platform: 'jd' | 'taobao';
-  initialFrame: RemoteBrowserFrame | null;
-  onLoggedIn: (session: PlatformSessionInfo) => void;
-  onMessage: (msg: string) => void;
-  verificationToken?: string;
-  jdMobile?: boolean;
-}) {
-  const [frame, setFrame] = useState<RemoteBrowserFrame | null>(initialFrame);
-  const [loading, setLoading] = useState(false);
-  const [frameError, setFrameError] = useState(initialFrame?.screenshot ? undefined : initialFrame?.message);
-  const [textInput, setTextInput] = useState('');
-  const pointerRef = useRef<RemotePointerInteraction | null>(null);
-  const lastPointerEndRef = useRef(0);
-  const actionBusyRef = useRef(false);
-  const frameBusyRef = useRef(false);
-  const frameIdRef = useRef<number | undefined>(undefined);
-  const imgRef = useRef<HTMLImageElement | null>(null);
-  const base = verificationToken ? verificationBase : `/api/sessions/${platform}/remote`;
-
-  const vw = frame?.viewport?.width || 1280;
-  const vh = frame?.viewport?.height || 800;
-
-  useEffect(() => {
-    if (initialFrame?.screenshot) {
-      setFrame(initialFrame);
-      setFrameError(undefined);
-    }
-  }, [initialFrame]);
-
-  async function readFrame(response: Response): Promise<RemoteBrowserFrame & PlatformSessionInfo> {
-    if (response.status >= 500) throw new Error('服务端暂时无法启动实时画面，请稍后重试');
-    const data = (await response.json()) as RemoteBrowserFrame & PlatformSessionInfo;
-    if (!response.ok) throw new Error(data.message || '无法获取实时画面');
-    return data;
-  }
-
-  async function initRemote(resetToLogin = false) {
-    if (pointerRef.current || actionBusyRef.current) return;
-    setLoading(true);
-    actionBusyRef.current = true;
-    try {
-      const res = await fetch(verificationToken ? `${base}/frame` : `${base}/start`, verificationToken ? {
-        headers: verificationHeaders(verificationToken),
-        signal: AbortSignal.timeout(12000),
-      } : {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ keepCurrent: !resetToLogin, ...(platform === 'jd' ? { jdMobile } : {}) }),
-      });
-      const data = await readFrame(res);
-      if (data.state === 'ready') {
-        setFrame(null);
-        setFrameError('已返回商品页，请点击「确定」继续采集');
-        return;
-      }
-      if (data.state === 'logged_in') {
-        onLoggedIn(data);
-        return;
-      }
-      setFrame(data);
-      frameIdRef.current = data.frameId;
-      setFrameError(data.screenshot ? undefined : data.message);
-      if (data.message) onMessage(data.message);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : '无法连接云端实时浏览器画面';
-      setFrameError(message);
-      onMessage(message);
-    } finally {
-      setLoading(false);
-      actionBusyRef.current = false;
-    }
-  }
-
-  useEffect(() => {
-    if (!frame?.screenshot) {
-      void initRemote(false);
-    }
-    let lastPoll = 0;
-    const controller = new AbortController();
-    const timer = window.setInterval(async () => {
-      const now = Date.now();
-      const interacting = pointerRef.current || now - lastPointerEndRef.current < 500;
-      const interval = verificationToken ? (interacting ? 40 : 850) : (interacting ? 140 : 1350);
-      if (actionBusyRef.current || frameBusyRef.current || now - lastPoll < interval) return;
-      lastPoll = now;
-      frameBusyRef.current = true;
-      try {
-        const after = frameIdRef.current === undefined ? '' : `?after=${frameIdRef.current}`;
-        const res = await fetch(`${base}/frame${after}`, {
-          headers: verificationToken ? verificationHeaders(verificationToken) : undefined,
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
-        });
-        const data = await readFrame(res);
-        if (data.state === 'unchanged') return;
-        if (data.state === 'ready' && !controller.signal.aborted) {
-          setFrame(null);
-          setFrameError('已返回商品页，请点击「确定」继续采集');
-          return;
-        }
-        if (data.state === 'logged_in') {
-          onLoggedIn(data);
-          return;
-        }
-        if (!actionBusyRef.current && !controller.signal.aborted) {
-          setFrameError(data.screenshot ? undefined : data.message);
-          if (data.screenshot) {
-            frameIdRef.current = data.frameId;
-            setFrame(data);
-          }
-        }
-      } catch (error) {
-        // Retain the last frame while the connection recovers.
-        if (!actionBusyRef.current && !controller.signal.aborted) {
-          setFrameError(error instanceof Error ? error.message : '暂时无法获取实时画面');
-        }
-      } finally {
-        frameBusyRef.current = false;
-      }
-    }, verificationToken ? 50 : 140);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-      const pointer = pointerRef.current;
-      if (pointer && !pointer.end) {
-        pointer.end = { type: 'cancel' };
-        void flushPointer(pointer);
-      }
-    };
-  }, [platform, verificationToken]);
-
-  async function sendRemoteAction(payload: Record<string, unknown>) {
-    if (pointerRef.current || actionBusyRef.current) return;
-    actionBusyRef.current = true;
-    setLoading(true);
-    try {
-      const res = await fetch(`/api/sessions/${platform}/remote/action`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await readFrame(res);
-      if (data.state === 'logged_in') {
-        onLoggedIn(data);
-        return;
-      }
-      setFrameError(data.screenshot ? undefined : data.message);
-      if (data.screenshot) setFrame(data);
-    } catch (error) {
-      setFrameError(error instanceof Error ? error.message : '实时操作失败，请重试');
-    } finally {
-      setLoading(false);
-      actionBusyRef.current = false;
-    }
-  }
-
-  function clientToVirtual(clientX: number, clientY: number): { x: number; y: number } {
-    const el = imgRef.current;
-    if (!el) return { x: 0, y: 0 };
-    const rect = el.getBoundingClientRect();
-    const rx = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    const ry = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
-    return {
-      x: Math.round(rx * vw),
-      y: Math.round(ry * vh),
-    };
-  }
-
-  async function sendPointer(id: string, event: RemotePointerEvent) {
-    const response = await fetch(`${base}/pointer`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(verificationToken ? verificationHeaders(verificationToken) : {}),
-      },
-      body: JSON.stringify({ id, ...event }),
-      keepalive: event.type === 'cancel' || event.type === 'up',
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!response.ok) {
-      const data = await response.json().catch(() => ({})) as { message?: string };
-      throw new Error(data.message || '鼠标连线失败，请重新按下');
-    }
-  }
-
-  async function flushPointer(pointer: RemotePointerInteraction) {
-    if (pointer.sending) return;
-    pointer.sending = true;
-    try {
-      if (!pointer.started) {
-        await sendPointer(pointer.id, { type: 'down', ...pointer.start });
-        pointer.started = true;
-      }
-      while (pointer.end?.type !== 'cancel' && pointer.moves.length > 0) {
-        await sendPointer(pointer.id, { type: 'move', points: pointer.moves.splice(0, 24) });
-      }
-      if (pointer.end) {
-        await sendPointer(pointer.id, pointer.end);
-        lastPointerEndRef.current = Date.now();
-        if (pointerRef.current === pointer) pointerRef.current = null;
-      }
-    } catch (error) {
-      if (pointerRef.current === pointer) pointerRef.current = null;
-      void sendPointer(pointer.id, { type: 'cancel' }).catch(() => {});
-      onMessage(error instanceof Error ? error.message : '鼠标操作中断，请重试');
-    } finally {
-      pointer.sending = false;
-    }
-  }
-
-  function handlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    if (!frame?.screenshot || actionBusyRef.current || pointerRef.current || !e.isPrimary || e.button !== 0) return;
-    e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    const id = browserInteractionId();
-    const pointer: RemotePointerInteraction = {
-      id,
-      browserPointerId: e.pointerId,
-      start: clientToVirtual(e.clientX, e.clientY),
-      started: false,
-      sending: false,
-      moves: [],
-    };
-    pointerRef.current = pointer;
-    void flushPointer(pointer);
-  }
-
-  function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
-    const pointer = pointerRef.current;
-    if (!pointer || pointer.browserPointerId !== e.pointerId || pointer.end) return;
-    const samples = e.nativeEvent.getCoalescedEvents?.();
-    for (const sample of samples?.length ? samples : [e]) {
-      pointer.moves.push(clientToVirtual(sample.clientX, sample.clientY));
-    }
-    if (pointer.moves.length > 256) {
-      pointer.end = { type: 'cancel' };
-      onMessage('远程操作延迟过高，本次拖动已中止，请重试');
-    }
-    void flushPointer(pointer);
-  }
-
-  function finishPointer(e: React.PointerEvent<HTMLDivElement>, type: 'up' | 'cancel') {
-    const pointer = pointerRef.current;
-    if (!pointer || pointer.browserPointerId !== e.pointerId || pointer.end) return;
-    pointer.end = type === 'up' ? { type, ...clientToVirtual(e.clientX, e.clientY) } : { type };
-    void flushPointer(pointer);
-  }
-
-  function handleSendText(e: React.FormEvent) {
-    e.preventDefault();
-    if (!textInput) return;
-    const val = textInput;
-    setTextInput('');
-    void sendRemoteAction({ type: 'type', text: val });
-  }
-
-  return (
-    <div className="remote-browser-box">
-      <div className="remote-browser-toolbar">
-        <div className="remote-url-pill" title={frame?.url || ''}>
-          <span className="remote-live-dot" />
-          <span className="sf-mono">{frame?.url || (frameError && !loading ? '实时画面暂不可用' : '正在连接云端浏览器画面…')}</span>
-        </div>
-        {!verificationToken && <div className="remote-tool-btns">
-          <button
-            type="button"
-            className="apple-btn-secondary sm"
-            disabled={loading}
-            onClick={() => void sendRemoteAction({ type: 'scroll', deltaY: -260 })}
-          >
-            上滚
-          </button>
-          <button
-            type="button"
-            className="apple-btn-secondary sm"
-            disabled={loading}
-            onClick={() => void sendRemoteAction({ type: 'scroll', deltaY: 260 })}
-          >
-            下滚
-          </button>
-          <button
-            type="button"
-            className="apple-btn-secondary sm"
-            disabled={loading}
-            onClick={() => void sendRemoteAction({ type: 'reload' })}
-          >
-            刷新网页
-          </button>
-          <button
-            type="button"
-            className="apple-btn-secondary sm"
-            disabled={loading}
-            onClick={() => void initRemote(true)}
-          >
-            重置回登录页
-          </button>
-        </div>}
-      </div>
-
-      {!verificationToken && <form className="remote-input-bar" onSubmit={handleSendText}>
-        <input
-          type="text"
-          value={textInput}
-          onChange={e => setTextInput(e.target.value)}
-          placeholder="先在下方画面中点击输入框使其获得焦点，再在此输入手机号 / 短信验证码 / 文字并点击「填入」..."
-        />
-        <button type="submit" className="apple-btn-primary sm" disabled={loading || !textInput}>
-          填入文字
-        </button>
-        <button
-          type="button"
-          className="apple-btn-secondary sm"
-          disabled={loading}
-          onClick={() => void sendRemoteAction({ type: 'key', key: 'Backspace' })}
-        >
-          退格
-        </button>
-        <button
-          type="button"
-          className="apple-btn-secondary sm"
-          disabled={loading}
-          onClick={() => void sendRemoteAction({ type: 'key', key: 'Enter' })}
-        >
-          回车
-        </button>
-      </form>}
-
-      <div className="remote-tip-row">
-        {verificationToken ? <span>在画面中按淘宝提示完成验证，再点击「确定」。</span> : <span>
-          操作说明：直接在下方画面中<strong>点击按钮/点选验证码</strong>，或<strong>按住鼠标左键拖动滑块</strong>即可过人机验证；验证/登录完成后系统将自动识别并保存完整 Cookie。
-        </span>}
-        {loading && <span className="remote-sync-tag">正在同步云端操作…</span>}
-      </div>
-
-      <div
-        className="remote-stage-wrap"
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={e => finishPointer(e, 'up')}
-        onPointerCancel={e => finishPointer(e, 'cancel')}
-        onLostPointerCapture={e => finishPointer(e, 'cancel')}
-      >
-        {frame?.screenshot ? (
-          <img
-            ref={imgRef}
-            src={frame.screenshot}
-            alt="云端实时浏览器验证画面"
-            className="remote-stage-img"
-            draggable={false}
-          />
-        ) : (
-          <div className="remote-stage-empty">
-            {loading ? '正在加载服务端 Chromium 实时画面…' : frameError || '正在获取实时画面…'}
-          </div>
-        )}
-      </div>
+      </div>}
     </div>
   );
 }
 
 function TaobaoVerificationDialog({ token, onDismiss, onCollected }: {
   token: string;
-  onDismiss: (message?: string) => void;
+  onDismiss: (message: string, recheck?: boolean) => void;
   onCollected: (product: MonitoredProduct & { message?: string }) => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -1137,14 +754,20 @@ function TaobaoVerificationDialog({ token, onDismiss, onCollected }: {
         message?: string; code?: string; verificationAvailable?: boolean;
       };
       if (response.ok) {
+        if (!data?.key || !Array.isArray(data.priceHistory)) {
+          onDismiss('未能读取验证后的商品记录，正在同步关注列表。', true);
+          return;
+        }
         onCollected(data);
-      } else if ([403, 410].includes(response.status) || (data.code && !data.verificationAvailable)) {
-        onDismiss(data.message || '商品验证已结束');
+      } else if (response.status >= 500 && !data.verificationAvailable) {
+        onDismiss('未能确认验证后的采集结果，正在同步关注列表。', true);
+      } else if ([403, 404, 409, 410].includes(response.status) || (data.code && !data.verificationAvailable)) {
+        onDismiss(data.message || '商品验证已结束', true);
       } else {
         setMessage(data.message || '暂时无法继续采集');
       }
     } catch {
-      setMessage('暂时无法连接服务器，请稍后重试');
+      onDismiss('未收到验证后的采集结果，正在同步关注列表。请先核对采集时间，避免重复采集。', true);
     } finally {
       setBusy(false);
     }
@@ -1158,13 +781,13 @@ function TaobaoVerificationDialog({ token, onDismiss, onCollected }: {
       onCancel={event => { event.preventDefault(); cancel(); }}
     >
       <h2 id="taobao-verification-title">淘宝商品验证</h2>
-      <RemoteBrowserViewport
+      {busy ? <div className="apple-callout" role="status">正在继续采集原商品，请稍候…</div> : <RemoteBrowserViewport
         platform="taobao"
         verificationToken={token}
         initialFrame={null}
         onLoggedIn={() => {}}
         onMessage={setMessage}
-      />
+      />}
       <p role="status" className="product-verification-status">{message}</p>
       <div className="product-verification-actions">
         <button type="button" className="apple-btn-secondary" onClick={cancel} disabled={busy}>取消</button>
@@ -1176,716 +799,381 @@ function TaobaoVerificationDialog({ token, onDismiss, onCollected }: {
   );
 }
 
+function searchWatchlist(products: MonitoredProduct[], input: string) {
+  const query = input.normalize('NFKC').trim().toLowerCase();
+  if (!query) return products;
+
+  // 搜索只读本地记录。商品详情页上的跟踪参数不影响匹配，同款指定了 SKU 则精确匹配。
+  const link = input.match(/https?:\/\/[^\s"'<>)\]]+/i)?.[0];
+  if (link) {
+    let parsed: URL;
+    try {
+      const url = link.toLowerCase().replace(/&amp;/g, '&').replace(/[，。！？；、」】.,;!]+$/, '');
+      parsed = new URL(url);
+    } catch {
+      return [];
+    }
+    const { hostname, pathname, searchParams } = parsed;
+    if (['item.jd.com', 'item.m.jd.com', 'wqitem.jd.com'].includes(hostname)) {
+      const id = pathname.match(/\/(\d+)\.html$/)?.[1] || searchParams.get('sku') ||
+        searchParams.get('wareid') || searchParams.get('id');
+      return products.filter(item => item.key.startsWith('jd:') && item.id === id);
+    }
+    if (!/^(item|h5\.m|main\.m|a\.m|world)\.taobao\.com$/.test(hostname) &&
+        !/^(chaoshi\.)?detail(\.m)?\.tmall\.(com|hk)$/.test(hostname)) return [];
+    const id = searchParams.get('id') || searchParams.get('itemid') || pathname.match(/\/(?:i|item\/)(\d+)\.htm/)?.[1];
+    const skus = [...searchParams.getAll('skuid'), ...searchParams.getAll('sku_id')];
+    return products.filter(item => item.key.startsWith('taobao:') && item.id === id && skus.every(sku => sku === item.skuId));
+  }
+
+  const identifier = query.match(/^(sku(?:[_\s]?id)?|(?:商品\s*)?id)\s*[:=#]?\s*(\d+)$/);
+  if (identifier) {
+    const field = identifier[1].startsWith('sku') ? 'skuId' : 'id';
+    return products.filter(item => item[field] === identifier[2]);
+  }
+  const terms = query.split(/\s+/);
+  return products.filter(item => {
+    const text = [item.title, item.shopName, item.brandName, item.spec, item.platformLabel || item.platform,
+      '商品 id', item.id, item.skuId && 'sku', item.skuId].join(' ').normalize('NFKC').toLowerCase();
+    return terms.every(term => text.includes(term));
+  });
+}
+
 function App() {
   const [activePage, setActivePage] = useState<NavPage>('home');
-  const [status, setStatus] = useState('连接中');
   const [url, setUrl] = useState('');
   const [result, setResult] = useState('');
   const [productVerification, setProductVerification] = useState<{ token: string; clearInput: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const [products, setProducts] = useState<MonitoredProduct[]>([]);
-  const [selectedKey, setSelectedKey] = useState<string>('');
-  const [productActionBusy, setProductActionBusy] = useState<string>('');
+  const { products, loading: listLoading, error: listError, syncedAt, sync, forceSync, applyUpdate } = useProductList(activePage === 'home');
+  const [selectedKey, setSelectedKey] = useState('');
+  const [productAction, setProductAction] = useState<{
+    key: string; kind: ProductAction;
+  } | null>(null);
+  const changingProducts = busy || productAction != null || productVerification != null;
+  const canAddProduct = !changingProducts && Boolean(url.trim()) && (products.length > 0 || (!listLoading && !listError));
+  const detailsRef = useRef<HTMLDivElement>(null);
   const [watchSearch, setWatchSearch] = useState<string>('');
   const [watchFilter, setWatchFilter] = useState<WatchlistFilter>('all');
 
-  // 第一排：京东登录态
-  const [jdMessage, setJdMessage] = useState('京东登录态持久保存在服务端，刷新网页或重启服务不会丢失。');
-  const [jdBusy, setJdBusy] = useState(false);
-  const [jdSession, setJdSession] = useState<PlatformSessionInfo | null>(null);
-  const [jdQr, setJdQr] = useState<JdQrCodeState | null>(null);
-  const [jdRemoteFrame, setJdRemoteFrame] = useState<RemoteBrowserFrame | null>(null);
-  const [authTab, setAuthTab] = useState<'qrcode' | 'sms' | 'remote' | 'mobile'>('qrcode');
-  const [showJdAuthPanel, setShowJdAuthPanel] = useState(false);
-  const [mobileInput, setMobileInput] = useState('');
-  const [smsCodeInput, setSmsCodeInput] = useState('');
-  const [smsCountdown, setSmsCountdown] = useState(0);
-
-  // 第二排：淘宝登录态（与京东完全一致的网页内扫码 + 手机号短信验证码 + 云端实时人机验证）
-  const [tbMessage, setTbMessage] = useState('淘宝登录态持久保存在服务端，刷新网页或重启服务不会丢失。');
-  const [tbBusy, setTbBusy] = useState(false);
-  const [tbSession, setTbSession] = useState<PlatformSessionInfo | null>(null);
-  const [tbQr, setTbQr] = useState<JdQrCodeState | null>(null);
-  const [tbRemoteFrame, setTbRemoteFrame] = useState<RemoteBrowserFrame | null>(null);
-  const [tbAuthTab, setTbAuthTab] = useState<'qrcode' | 'sms' | 'remote'>('qrcode');
-  const [showTbAuthPanel, setShowTbAuthPanel] = useState(false);
-  const [tbMobileInput, setTbMobileInput] = useState('');
-  const [tbSmsCodeInput, setTbSmsCodeInput] = useState('');
-  const [tbSmsCountdown, setTbSmsCountdown] = useState(0);
+  const jd = usePlatformAccount('jd', activePage === 'sessions');
+  const taobao = usePlatformAccount('taobao', activePage === 'sessions');
 
   // 飞书推送配置
-  const [feishuConfig, setFeishuConfig] = useState<FeishuConfigState>({
-    webhookUrl: '',
-    secret: '',
-    enabled: true,
-    notifyOnPriceDrop: true,
-    notifyOnDelist: true,
-    notifyOnSessionExpire: true,
-  });
+  const [savedFeishu, setSavedFeishu] = useState<FeishuConfigState | null>(null);
+  const [feishuChanges, setFeishuChanges] = useState<FeishuChanges>({});
   const [feishuMessage, setFeishuMessage] = useState('');
-  const [feishuBusy, setFeishuBusy] = useState(false);
+  const [feishuAction, setFeishuAction] = useState<'read' | 'save' | 'test' | null>(null);
+  const [feishuStale, setFeishuStale] = useState(false);
+  const feishuBusy = feishuAction !== null;
+  const feishuLocked = feishuBusy || feishuStale;
+  const feishuConfig = { ...savedFeishu, ...feishuChanges };
+  const feishuEnabled = Boolean(!feishuStale && savedFeishu?.hasWebhook && savedFeishu.enabled);
+  const priceAlertsEnabled = !savedFeishu || feishuStale ? null : feishuEnabled && savedFeishu.notifyOnPriceDrop;
+  const feishuStatus = !savedFeishu ? (feishuMessage ? '读取失败' : '读取中')
+    : feishuStale ? '待重新读取'
+    : !savedFeishu.hasWebhook ? '未配置' : feishuEnabled ? '已启用' : '已关闭';
+  const feishuDirty = Boolean(feishuConfig.webhookUrl || feishuConfig.secret ||
+    feishuConfig.clearWebhook || feishuConfig.clearSecret ||
+    feishuConfig.enabled !== savedFeishu?.enabled ||
+    feishuConfig.notifyOnPriceDrop !== savedFeishu?.notifyOnPriceDrop ||
+    feishuConfig.notifyOnDelist !== savedFeishu?.notifyOnDelist ||
+    feishuConfig.notifyOnSessionExpire !== savedFeishu?.notifyOnSessionExpire);
 
-  function isProductDropped(item: MonitoredProduct): boolean {
-    if (item.finalPrice === null || item.initialPrice === null) return false;
-    return (
-      item.lastDropAmount > 0 ||
-      item.finalPrice < item.initialPrice ||
-      item.finalPrice < item.pagePrice
-    );
-  }
+  // 切回设置或浏览器标签页时更新推送状态，不打断编辑，也不自动合并冲突草稿。
+  const feishuPageOpen = useRef(false);
+  useEffect(() => {
+    const entering = !feishuPageOpen.current && activePage === 'feishu';
+    feishuPageOpen.current = activePage === 'feishu';
+    if (!feishuPageOpen.current || feishuDirty || feishuBusy || (feishuStale && savedFeishu)) return;
+    const refresh = () => { if (!document.hidden) void loadFeishu(); };
+    if (entering) refresh();
+    document.addEventListener('visibilitychange', refresh);
+    return () => document.removeEventListener('visibilitychange', refresh);
+  }, [activePage, feishuDirty, feishuBusy, feishuStale, savedFeishu]);
 
-  const filteredWatchlist = useMemo(() => {
-    const q = watchSearch.trim().toLowerCase();
-    return products.filter(item => {
-      if (q) {
-        const haystack = [
-          item.title,
-          item.shopName,
-          item.brandName,
-          item.spec,
-          item.id,
-          item.platformLabel || item.platform,
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(q)) return false;
-      }
-      const dropped = isProductDropped(item);
-      if (watchFilter === 'dropped') return dropped;
-      if (watchFilter === 'unchanged') return item.finalPrice !== null && !dropped;
-      if (watchFilter === 'low') return isAtHistoricLow(item);
-      return true;
-    });
-  }, [products, watchSearch, watchFilter]);
+  const searchResults = useMemo(() => searchWatchlist(products, watchSearch), [products, watchSearch]);
 
-  const watchCounts = useMemo(() => {
-    const dropped = products.filter(p => isProductDropped(p)).length;
-    const unchanged = products.filter(p => p.finalPrice !== null && !isProductDropped(p)).length;
-    const low = products.filter(isAtHistoricLow).length;
-    return { all: products.length, dropped, unchanged, low };
-  }, [products]);
-
-  const selectedProduct = useMemo(
-    () =>
-      products.find(p => p.key === selectedKey) ||
-      filteredWatchlist[0] ||
-      products[0] ||
-      null,
-    [products, filteredWatchlist, selectedKey],
+  const filteredWatchlist = useMemo(
+    () => searchResults.filter(item => matchesFilter(item, watchFilter)),
+    [searchResults, watchFilter],
   );
+  const selectedProduct = filteredWatchlist.find(p => p.key === selectedKey) ?? filteredWatchlist[0];
+  const filters: [WatchlistFilter, string][] = [
+    ['all', '全部'], ['dropped', '降价'], ['unchanged', '未降'], ['low', '史低'],
+  ];
+  if (watchFilter === 'target' || products.some(item => item.targetPrice != null)) filters.push(['target', '达标']);
+  if (watchFilter === 'paused' || products.some(item => item.pausedAt)) filters.push(['paused', '暂停']);
+  if (watchFilter === 'failed' || products.some(item => matchesFilter(item, 'failed'))) filters.push(['failed', '失败']);
+
+  // Keep the initially displayed SKU selected when another page adds a product to the top.
+  useEffect(() => {
+    if (selectedProduct && !products.some(product => product.key === selectedKey)) setSelectedKey(selectedProduct.key);
+  }, [products, selectedKey, selectedProduct]);
+
+  useEffect(() => {
+    if (!result) return;
+    const timer = window.setTimeout(() => setResult(''), 15000);
+    return () => window.clearTimeout(timer);
+  }, [result]);
 
   useEffect(() => {
     const controller = new AbortController();
-    const load = (path: string, timeout = 10000) => fetch(path, {
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]),
-    });
-    load('/api/health')
-      .then(response => {
-        if (!response.ok) throw new Error('API unavailable');
-        return response.json();
-      })
-      .then((data: { status: string }) => setStatus(data.status === 'ok' ? '服务在线' : '服务异常'))
-      .catch((error: Error) => {
-        if (error.name !== 'AbortError') setStatus('未连接');
-      });
-
-    load('/api/products')
-      .then(res => {
-        if (!res.ok) throw new Error('无法读取商品列表');
-        return res.json();
-      })
-      .then((data: { products?: MonitoredProduct[] } | null) => {
-        if (data?.products) {
-          setProducts(data.products);
-          if (data.products[0]) setSelectedKey(data.products[0].key);
-        }
-      })
-      .catch((error: Error) => {
-        if (error.name !== 'AbortError') {
-          setResult(previous => previous || '商品列表暂时无法加载，请稍后刷新页面');
-        }
-      });
-
-    load('/api/sessions/jd/status', 18000)
-      .then(res => (res.ok ? res.json() : null))
-      .then((data: PlatformSessionInfo | null) => {
-        if (data) {
-          setJdSession(data);
-          if (data.state === 'logged_in' || data.mobileLoginReady) {
-            setJdQr(null);
-            setShowJdAuthPanel(false);
-            setJdMessage(data.message);
-          } else {
-            setShowJdAuthPanel(true);
-          }
-        }
-      })
-      .catch(() => {});
-
-    load('/api/sessions/taobao/status')
-      .then(res => (res.ok ? res.json() : null))
-      .then((data: PlatformSessionInfo | null) => {
-        if (data) {
-          setTbSession(data);
-          if (data.state === 'logged_in') {
-            setTbQr(null);
-            setShowTbAuthPanel(false);
-            setTbMessage(data.message);
-          } else {
-            setShowTbAuthPanel(true);
-            if (data.message) setTbMessage(data.message);
-          }
-        }
-      })
-      .catch(() => {});
-
-    load('/api/feishu/config')
-      .then(res => (res.ok ? res.json() : null))
-      .then((data: FeishuConfigState | null) => {
-        if (data) {
-          setFeishuConfig({
-            webhookUrl: data.webhookUrl || '',
-            secret: data.secret || '',
-            enabled: data.enabled ?? true,
-            notifyOnPriceDrop: data.notifyOnPriceDrop ?? true,
-            notifyOnDelist: data.notifyOnDelist ?? true,
-            notifyOnSessionExpire: data.notifyOnSessionExpire ?? true,
-            lastPushAt: data.lastPushAt,
-            lastPushStatus: data.lastPushStatus,
-            lastPushMessage: data.lastPushMessage,
-          });
-        }
-      })
-      .catch(() => {});
+    void loadFeishu(controller.signal);
 
     return () => controller.abort();
   }, []);
 
-  useEffect(() => {
-    if (!showJdAuthPanel || authTab !== 'qrcode' || !jdQr || !['qr_ready', 'qr_waiting', 'qr_scanned'].includes(jdQr.state)) {
+  function selectProduct(key: string, focusDetails = false) {
+    setSelectedKey(key);
+    if (focusDetails || window.matchMedia('(max-width: 1080px)').matches) {
+      requestAnimationFrame(() => {
+        detailsRef.current?.focus({ preventScroll: true });
+        detailsRef.current?.scrollIntoView({ block: 'start' });
+      });
+    }
+  }
+
+  function applyCollectedProduct(product: MonitoredProduct, reveal: boolean) {
+    applyUpdate(product);
+    if (reveal) {
+      setWatchSearch('');
+      setWatchFilter('all');
+      selectProduct(product.key);
+    }
+  }
+
+  async function saveProductSetting(item: MonitoredProduct, change: { targetPrice: number | null } | { paused: boolean }) {
+    const kind = 'paused' in change ? 'monitoring' : 'target';
+    setProductAction({ key: item.key, kind });
+    try {
+      const res = await fetch(`/api/products/${encodeURIComponent(item.key)}/${kind}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...change,
+          expectedCreatedAt: item.createdAt,
+          expectedTargetPrice: kind === 'target' ? item.targetPrice ?? null : undefined,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const data = await res.json().catch(() => null) as { product?: MonitoredProduct; message?: string } | null;
+      if (!res.ok || !data?.product || data.product.key !== item.key) {
+        const message = data?.message || '无法确认监控设置，正在同步关注列表';
+        if (res.status === 404 || res.status === 409) setResult(message);
+        throw new Error(message);
+      }
+      applyUpdate(data.product);
+    } catch (err) {
+      void forceSync();
+      if (err instanceof TypeError || (err instanceof Error && err.name === 'TimeoutError')) {
+        throw new Error('未收到保存结果，正在同步关注列表，请核对监控设置');
+      }
+      throw err;
+    } finally {
+      setProductAction(null);
+    }
+  }
+
+  async function toggleMonitoring(item: MonitoredProduct) {
+    const paused = !item.pausedAt;
+    try {
+      await saveProductSetting(item, { paused });
+      setResult(paused ? '已暂停该规格的巡检和提醒，保留目标价和历史记录。' : '已恢复监控，将按原间隔巡检。');
+    } catch (err) {
+      setResult(err instanceof Error ? err.message : '监控状态更新失败');
+    }
+  }
+
+  function reportCollectionFailure(action: '添加' | '刷新', reason: unknown, status?: number) {
+    const message = typeof reason === 'string' && reason !== 'Internal server error' ? reason.replace(/[。\s]+$/, '') : '';
+    if (status && status < 500 && status !== 408) {
+      setResult(message || `${action}失败（HTTP ${status}）`);
+      if (status === 404 || status === 409) void forceSync();
       return;
     }
-    const controller = new AbortController();
-    let polling = false;
-    const timer = window.setInterval(async () => {
-      if (polling) return;
-      polling = true;
-      try {
-        const res = await fetch('/api/sessions/jd/qrcode/status', { signal: controller.signal });
-        if (!res.ok) return;
-        const data = (await res.json()) as JdQrCodeState & PlatformSessionInfo;
-        if (controller.signal.aborted) return;
-        if (data.state === 'logged_in') {
-          setJdQr(null);
-          setShowJdAuthPanel(false);
-          setJdSession(data);
-          setJdMessage(data.message);
-          return;
-        }
-        if (data.state === 'verify_required') {
-          setJdQr(null);
-          setJdRemoteFrame(data);
-          setAuthTab('remote');
-          setShowJdAuthPanel(true);
-          setJdMessage(data.message);
-          return;
-        }
-        setJdQr(prev =>
-          prev
-            ? {
-                ...data,
-                qrImage: prev.qrImage,
-                token: prev.token,
-              }
-            : null,
-        );
-        setJdMessage(`扫码状态 [${data.code ?? '-'}]：${data.message}`);
-      } catch {
-        // Retry on the next poll.
-      } finally {
-        polling = false;
-      }
-    }, 2200);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-    };
-  }, [jdQr?.state, showJdAuthPanel, authTab]);
-
-  useEffect(() => {
-    if (smsCountdown <= 0) return;
-    const t = window.setInterval(() => {
-      setSmsCountdown(prev => Math.max(0, prev - 1));
-    }, 1000);
-    return () => window.clearInterval(t);
-  }, [smsCountdown]);
-
-  // 淘宝二维码扫码状态实时轮询（登录成功后二维码实时自动关闭并切换为已登录状态）
-  useEffect(() => {
-    if (!showTbAuthPanel || tbAuthTab !== 'qrcode' || !tbQr || !['qr_ready', 'qr_waiting', 'qr_scanned'].includes(tbQr.state)) {
-      return;
-    }
-    const controller = new AbortController();
-    let polling = false;
-    const timer = window.setInterval(async () => {
-      if (polling) return;
-      polling = true;
-      try {
-        const res = await fetch('/api/sessions/taobao/qrcode/status', { signal: controller.signal });
-        if (!res.ok) return;
-        const data = (await res.json()) as JdQrCodeState & PlatformSessionInfo;
-        if (controller.signal.aborted) return;
-        if (data.state === 'logged_in') {
-          setTbQr(null);
-          setShowTbAuthPanel(false);
-          setTbSession(data);
-          setTbMessage(data.message);
-          return;
-        }
-        if (data.state === 'verify_required') {
-          setTbQr(null);
-          setTbRemoteFrame(data);
-          setTbAuthTab('remote');
-          setTbMessage(data.message);
-          return;
-        }
-        setTbQr(prev =>
-          prev
-            ? {
-                ...data,
-                qrImage: prev.qrImage,
-                token: prev.token,
-              }
-            : null,
-        );
-        setTbMessage(`淘宝扫码状态 [${data.code ?? '-'}]：${data.message}`);
-      } catch {
-        // Retry on the next poll.
-      } finally {
-        polling = false;
-      }
-    }, 2200);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-    };
-  }, [tbQr?.state, showTbAuthPanel, tbAuthTab]);
-
-  useEffect(() => {
-    if (tbSmsCountdown <= 0) return;
-    const t = window.setInterval(() => {
-      setTbSmsCountdown(prev => Math.max(0, prev - 1));
-    }, 1000);
-    return () => window.clearInterval(t);
-  }, [tbSmsCountdown]);
-
-  function applyCollectedProduct(product: MonitoredProduct) {
-    setProducts(prev => {
-      const idx = prev.findIndex(item => item.key === product.key);
-      if (idx < 0) return [product, ...prev];
-      const copy = [...prev];
-      copy[idx] = product;
-      return copy;
-    });
-    setSelectedKey(product.key);
+    // 请求可能已经写入商品历史。只重读列表，不自动重复采集。
+    const hint = reason instanceof Error && reason.name === 'TimeoutError' ? `${action}请求超时` : message || `未能确认${action}结果`;
+    setResult(`${hint}。正在同步关注列表，请先核对商品和采集时间，避免重复采集。`);
+    void forceSync();
   }
 
   async function parse(event: React.FormEvent) {
     event.preventDefault();
+    if (!canAddProduct) return;
     setBusy(true);
     setResult('');
     try {
       const token = browserInteractionId();
-      const response = await fetch('/api/products/parse?url=' + encodeURIComponent(url), {
-        headers: verificationHeaders(token),
-        signal: AbortSignal.timeout(60000),
+      const response = await fetch('/api/products/parse', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...verificationHeaders(token) },
+        body: JSON.stringify({ url: url.trim() }),
+        signal: AbortSignal.timeout(75000),
       });
-      const data = (await response.json()) as MonitoredProduct & { message?: string; verificationAvailable?: boolean };
-      if (!response.ok && data.verificationAvailable) {
+      const data = await response.json().catch(() => null) as (MonitoredProduct & { message?: string; verificationAvailable?: boolean }) | null;
+      if (!response.ok && data?.verificationAvailable) {
         setProductVerification({ token, clearInput: true });
         return;
       }
-      if (!response.ok) throw new Error(data.message || '商品链接识别或抓取失败');
-      setResult(`${data.platformLabel || data.platform} · ${data.title.slice(0, 34)} — ${data.message}`);
-      applyCollectedProduct(data);
+      if (!response.ok) return reportCollectionFailure('添加', data?.message, response.status);
+      if (!data?.key || typeof data.title !== 'string' || !Array.isArray(data.priceHistory)) {
+        return reportCollectionFailure('添加', null);
+      }
+      setResult(`${data.platformLabel || data.platform} · ${data.title.slice(0, 34)} — ${data.message || '已保存监控记录'}`);
+      applyCollectedProduct(data, true);
       setUrl('');
     } catch (error) {
-      setResult(error instanceof Error && error.name === 'TimeoutError'
-        ? '服务器未在 60 秒内完成采集，请稍后重试'
-        : error instanceof TypeError ? '暂时无法连接 PricePulse 服务器，请稍后重试'
-          : error instanceof Error ? error.message : '服务未连接');
+      reportCollectionFailure('添加', error);
     } finally {
       setBusy(false);
     }
   }
 
   async function refreshProduct(item: MonitoredProduct) {
-    setProductActionBusy(item.key);
+    setProductAction({ key: item.key, kind: 'refresh' });
+    setResult('');
     try {
       const token = browserInteractionId();
-      const res = await fetch(`/api/products/${encodeURIComponent(item.key)}/refresh`, {
-        method: 'POST', headers: verificationHeaders(token), signal: AbortSignal.timeout(60000),
+      const query = new URLSearchParams();
+      if (item.createdAt) query.set('expectedCreatedAt', item.createdAt);
+      const res = await fetch(`/api/products/${encodeURIComponent(item.key)}/refresh?${query}`, {
+        method: 'POST', headers: verificationHeaders(token), signal: AbortSignal.timeout(65000),
       });
-      const data = (await res.json()) as { product?: MonitoredProduct; message?: string; verificationAvailable?: boolean };
-      if (!res.ok && data.verificationAvailable) {
+      const data = await res.json().catch(() => null) as { product?: MonitoredProduct; message?: string; verificationAvailable?: boolean } | null;
+      if (!res.ok && data?.verificationAvailable) {
         setProductVerification({ token, clearInput: false });
         return;
       }
-      if (!res.ok) throw new Error(data.message || '刷新失败');
-      if (data.product) applyCollectedProduct(data.product);
-      if (data.message) setResult(data.message);
+      if (!res.ok) return reportCollectionFailure('刷新', data?.message, res.status);
+      if (!data?.product || data.product.key !== item.key || !Array.isArray(data.product.priceHistory)) {
+        return reportCollectionFailure('刷新', null);
+      }
+      applyCollectedProduct(data.product, false);
+      setResult(data.message || '已刷新价格');
     } catch (err) {
-      setResult(err instanceof Error && err.name === 'TimeoutError'
-        ? '服务器未在 60 秒内完成刷新，请稍后重试'
-        : err instanceof TypeError ? '暂时无法连接 PricePulse 服务器，请稍后重试'
-          : err instanceof Error ? err.message : '刷新商品价格失败');
+      reportCollectionFailure('刷新', err);
     } finally {
-      setProductActionBusy('');
+      setProductAction(null);
     }
   }
 
   async function removeProduct(item: MonitoredProduct) {
-    setProductActionBusy(item.key);
+    const sku = item.skuId ? `SKU ${item.skuId}` : `商品 ID ${item.id}`;
+    const warning = item.priceHistory.length ? `该规格的 ${item.priceHistory.length} 条价格记录也将删除，无法恢复。` : '';
+    const hint = !item.pausedAt && warning ? '如需保留记录，可以取消后选择「暂停」。' : '';
+    if (!window.confirm(`移除「${item.title}」的监控？\n${item.spec} · ${sku}\n\n${warning}${hint}`)) return;
+    setProductAction({ key: item.key, kind: 'remove' });
+    setResult('');
     try {
-      const res = await fetch(`/api/products/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
-      const data = (await res.json()) as { products?: MonitoredProduct[]; message?: string };
-      if (data.products) {
-        setProducts(data.products);
-        if (selectedKey === item.key) {
-          setSelectedKey(data.products[0]?.key || '');
-        }
-      }
-    } finally {
-      setProductActionBusy('');
-    }
-  }
-
-  async function startJdQrLogin() {
-    setJdBusy(true);
-    setAuthTab('qrcode');
-    setShowJdAuthPanel(true);
-    try {
-      const response = await fetch('/api/sessions/jd/qrcode/start', { method: 'POST' });
-      const data = (await response.json()) as JdQrCodeState;
-      if (!response.ok) throw new Error(data.message || '获取京东二维码失败');
-      if (data.state === 'verify_required') {
-        setJdQr(null);
-        setJdRemoteFrame(data);
-        setAuthTab('remote');
-        setJdMessage(data.message);
-        return;
-      }
-      if (data.state === 'logged_in') {
-        setJdQr(null);
-        setJdSession(data);
-        setShowJdAuthPanel(false);
-        setJdMessage(data.message);
-        return;
-      }
-      setJdQr(data);
-      setJdMessage(data.message);
-    } catch (error) {
-      setJdMessage(error instanceof Error ? error.message : '无法连接本地服务');
-    } finally {
-      setJdBusy(false);
-    }
-  }
-
-  async function sendJdSmsCode() {
-    if (!/^1[3-9]\d{9}$/.test(mobileInput.trim())) {
-      setJdMessage('请输入有效的 11 位手机号码');
-      return;
-    }
-    setJdBusy(true);
-    try {
-      const res = await fetch('/api/sessions/jd/sms/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mobile: mobileInput.trim() }),
+      const query = new URLSearchParams({ compact: '1' });
+      if (item.createdAt) query.set('expectedCreatedAt', item.createdAt);
+      const res = await fetch(`/api/products/${encodeURIComponent(item.key)}?${query}`, {
+        method: 'DELETE', signal: AbortSignal.timeout(10000),
       });
-      const data = (await res.json()) as RemoteBrowserFrame & { message?: string; countdown?: number };
-      if (!res.ok) throw new Error(data.message || '发送验证码失败');
-      if (data.state === 'logged_in') {
-        setJdSession(data as PlatformSessionInfo);
-        setShowJdAuthPanel(false);
-        setJdMessage(data.message || '登录成功');
-        return;
-      }
-      if (data.state === 'verify_required') {
-        setJdRemoteFrame(data);
-        setAuthTab('remote');
-        setJdMessage(data.message || '请在下方云端实时画面中完成人机验证');
-        return;
-      }
-      setSmsCountdown(data.countdown || 60);
-      setJdMessage(data.message || '短信验证码已发送');
+      const data = await res.json().catch(() => null) as { removedKey?: string; products?: MonitoredProduct[]; message?: string } | null;
+      const removed = data?.removedKey === item.key ||
+        (Array.isArray(data?.products) && data.products.every(product => product.key !== item.key));
+      if (!res.ok || !removed) throw new Error(data?.message || '无法确认移除结果，正在同步关注列表');
+      applyUpdate({ removedKey: item.key });
+      setResult(`已移除「${item.title.slice(0, 30)}」· ${sku}`);
     } catch (err) {
-      setJdMessage(err instanceof Error ? err.message : '发送验证码失败');
+      setResult(err instanceof TypeError || (err instanceof Error && err.name === 'TimeoutError')
+        ? '未收到移除结果，正在重新读取关注列表' : err instanceof Error ? err.message : '移除商品失败');
+      void forceSync();
     } finally {
-      setJdBusy(false);
+      setProductAction(null);
     }
   }
 
-  async function submitJdSmsLogin(event: React.FormEvent) {
-    event.preventDefault();
-    setJdBusy(true);
+  function editFeishu(changes: FeishuChanges) {
+    setFeishuChanges(prev => ({ ...prev, ...changes }));
+    setFeishuMessage('');
+  }
+
+  async function loadFeishu(signal?: AbortSignal, feedback = '') {
+    setFeishuAction('read');
+    setFeishuMessage(feedback);
     try {
-      const res = await fetch('/api/sessions/jd/sms/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mobile: mobileInput.trim(),
-          code: smsCodeInput.trim(),
-        }),
+      const timeout = AbortSignal.timeout(10000);
+      const response = await fetch('/api/feishu/config', {
+        cache: 'no-store',
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
-      const data = (await res.json()) as PlatformSessionInfo & RemoteBrowserFrame;
-      if (!res.ok) throw new Error(data.message || '短信验证码登录失败');
-      if (data.state === 'logged_in') {
-        setJdSession(data);
-        setJdQr(null);
-        setShowJdAuthPanel(false);
-        setSmsCodeInput('');
-      } else if (data.state === 'verify_required') {
-        setJdRemoteFrame(data);
-        setAuthTab('remote');
+      const data = await readFeishuSettings(response);
+      if (signal?.aborted) return;
+      if (feedback && data.version !== savedFeishu?.version) {
+        setFeishuMessage(`飞书设置已变更，本次测试使用的是原配置。${feedback}`);
       }
-      setJdMessage(data.message);
+      setSavedFeishu(data);
+      // 仅在成功重读后丢弃旧草稿，包括改动后又恢复原值的选项。
+      setFeishuChanges({});
+      setFeishuStale(false);
     } catch (err) {
-      setJdMessage(err instanceof Error ? err.message : '登录失败');
+      if (signal?.aborted) return;
+      const error = err instanceof Error && err.name === 'Error' ? err.message : '读取飞书设置失败，请检查连接后重试';
+      setFeishuStale(true);
+      setFeishuMessage(feedback ? `${feedback.replace(/。$/, '')}。${error}` : error);
     } finally {
-      setJdBusy(false);
+      if (!signal?.aborted) setFeishuAction(null);
     }
   }
 
-  async function keepAliveJd() {
-    setJdBusy(true);
-    try {
-      const res = await fetch('/api/sessions/jd/keepalive', { method: 'POST' });
-      const data = (await res.json()) as PlatformSessionInfo;
-      if (!res.ok) throw new Error(data.message || '保活失败');
-      setJdSession(data);
-      setJdMessage(data.message);
-    } catch (err) {
-      setJdMessage(err instanceof Error ? err.message : '保活请求失败');
-    } finally {
-      setJdBusy(false);
-    }
-  }
-
-  async function checkJdSession() {
-    setJdBusy(true);
-    try {
-      const data = await fetchPlatformSessionStatus('jd');
-      setJdSession(data);
-      if (data.state === 'logged_in') {
-        setJdQr(null);
-        setShowJdAuthPanel(false);
-      }
-      setJdMessage(data.message || '检查完成');
-    } catch (error) {
-      setJdMessage(error instanceof Error ? error.message : '检查京东状态失败');
-    } finally {
-      setJdBusy(false);
-    }
-  }
-
-  async function logoutJdSession() {
-    setJdBusy(true);
-    try {
-      const response = await fetch('/api/sessions/jd/logout', { method: 'POST' });
-      const data = (await response.json()) as PlatformSessionInfo;
-      setJdSession(data);
-      setJdQr(null);
-      setShowJdAuthPanel(true);
-      setJdMessage(data.message || '已退出京东账号');
-    } catch {
-      setJdMessage('无法连接本地服务');
-    } finally {
-      setJdBusy(false);
-    }
-  }
-
-  async function startTaobaoQrLogin() {
-    setTbBusy(true);
-    setTbAuthTab('qrcode');
-    setShowTbAuthPanel(true);
-    try {
-      const response = await fetch('/api/sessions/taobao/qrcode/start', { method: 'POST' });
-      const data = (await response.json()) as JdQrCodeState;
-      if (!response.ok) throw new Error(data.message || '获取淘宝二维码失败');
-      if (data.state === 'verify_required') {
-        setTbQr(null);
-        setTbRemoteFrame(data);
-        setTbAuthTab('remote');
-        setTbMessage(data.message);
-        return;
-      }
-      if (data.state === 'logged_in') {
-        setTbQr(null);
-        setTbSession(data);
-        setShowTbAuthPanel(false);
-        setTbMessage(data.message);
-        return;
-      }
-      setTbQr(data);
-      setTbMessage(data.message);
-    } catch (error) {
-      setTbMessage(error instanceof Error ? error.message : '无法连接本地服务');
-    } finally {
-      setTbBusy(false);
-    }
-  }
-
-  async function sendTaobaoSmsCode() {
-    if (!/^1[3-9]\d{9}$/.test(tbMobileInput.trim())) {
-      setTbMessage('请输入有效的 11 位手机号码');
-      return;
-    }
-    setTbBusy(true);
-    try {
-      const res = await fetch('/api/sessions/taobao/sms/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mobile: tbMobileInput.trim() }),
-      });
-      const data = (await res.json()) as RemoteBrowserFrame & { message?: string; countdown?: number };
-      if (!res.ok) throw new Error(data.message || '发送验证码失败');
-      if (data.state === 'logged_in') {
-        setTbSession(data as PlatformSessionInfo);
-        setShowTbAuthPanel(false);
-        setTbMessage(data.message || '登录成功');
-        return;
-      }
-      if (data.state === 'verify_required') {
-        setTbRemoteFrame(data);
-        setTbAuthTab('remote');
-        setTbMessage(data.message || '请在下方云端实时画面中拖动滑块完成验证');
-        return;
-      }
-      setTbSmsCountdown(data.countdown || 60);
-      setTbMessage(data.message || '淘宝短信验证码已发送');
-    } catch (err) {
-      setTbMessage(err instanceof Error ? err.message : '发送验证码失败');
-    } finally {
-      setTbBusy(false);
-    }
-  }
-
-  async function submitTaobaoSmsLogin(event: React.FormEvent) {
-    event.preventDefault();
-    setTbBusy(true);
-    try {
-      const res = await fetch('/api/sessions/taobao/sms/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mobile: tbMobileInput.trim(),
-          code: tbSmsCodeInput.trim(),
-        }),
-      });
-      const data = (await res.json()) as PlatformSessionInfo & RemoteBrowserFrame;
-      if (!res.ok) throw new Error(data.message || '淘宝短信验证码登录失败');
-      if (data.state === 'logged_in') {
-        setTbSession(data);
-        setTbQr(null);
-        setShowTbAuthPanel(false);
-        setTbSmsCodeInput('');
-      } else if (data.state === 'verify_required') {
-        setTbRemoteFrame(data);
-        setTbAuthTab('remote');
-      }
-      setTbMessage(data.message);
-    } catch (err) {
-      setTbMessage(err instanceof Error ? err.message : '登录失败');
-    } finally {
-      setTbBusy(false);
-    }
-  }
-
-  async function checkTaobaoSession() {
-    setTbBusy(true);
-    try {
-      const data = await fetchPlatformSessionStatus('taobao');
-      setTbSession(data);
-      if (data.state === 'logged_in') {
-        setTbQr(null);
-        setShowTbAuthPanel(false);
-      }
-      setTbMessage(data.message || '检查完成');
-    } catch (error) {
-      setTbMessage(error instanceof Error ? error.message : '检查淘宝状态失败');
-    } finally {
-      setTbBusy(false);
-    }
-  }
-
-  async function keepAliveTaobao() {
-    setTbBusy(true);
-    try {
-      const response = await fetch('/api/sessions/taobao/keepalive', { method: 'POST' });
-      const data = (await response.json()) as PlatformSessionInfo;
-      if (!response.ok) throw new Error(data.message || '保活失败');
-      setTbSession(data);
-      setTbMessage(data.message || '淘宝服务端保活完成');
-    } catch (err) {
-      setTbMessage(err instanceof Error ? err.message : '淘宝保活失败');
-    } finally {
-      setTbBusy(false);
-    }
-  }
-
-  async function logoutTaobaoSession() {
-    setTbBusy(true);
-    try {
-      const response = await fetch('/api/sessions/taobao/logout', { method: 'POST' });
-      const data = (await response.json()) as PlatformSessionInfo;
-      setTbSession(data);
-      setTbQr(null);
-      setShowTbAuthPanel(true);
-      setTbMessage(data.message || '已退出淘宝账号');
-    } catch {
-      setTbMessage('无法连接本地服务');
-    } finally {
-      setTbBusy(false);
-    }
+  function feishuConflict() {
+    setFeishuStale(true);
+    setFeishuMessage(feishuDirty
+      ? '其他页面已更改飞书设置。本次未保存，草稿已保留。请重新读取后再编辑。'
+      : '其他页面已更改飞书设置。本次未发送测试卡片，请重新读取并确认设置。');
   }
 
   async function saveFeishu(event: React.FormEvent) {
     event.preventDefault();
-    setFeishuBusy(true);
+    if (!savedFeishu || feishuLocked || !feishuDirty) return;
+    setFeishuAction('save');
     setFeishuMessage('');
     try {
       const res = await fetch('/api/feishu/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(feishuConfig),
+        body: JSON.stringify({ ...feishuChanges, enabled: feishuConfig.enabled, expectedVersion: savedFeishu.version }),
+        signal: AbortSignal.timeout(10000),
       });
-      const data = (await res.json()) as FeishuConfigState & { message?: string };
-      if (!res.ok) throw new Error(data.message || '保存飞书配置失败');
-      setFeishuConfig(prev => ({ ...prev, ...data }));
-      setFeishuMessage(data.message || '飞书 Webhook 配置已保存');
+      if (res.status === 409) return feishuConflict();
+      const data = await readFeishuSettings(res);
+      setSavedFeishu(data);
+      setFeishuChanges({});
+      setFeishuMessage(data.message || '飞书设置已保存');
     } catch (err) {
-      setFeishuMessage(err instanceof Error ? err.message : '保存失败');
+      setFeishuMessage(err instanceof Error && err.name === 'Error' ? err.message : '无法确认保存结果，草稿已保留。请重新读取设置核对。');
     } finally {
-      setFeishuBusy(false);
+      setFeishuAction(null);
     }
   }
 
   async function testFeishuPush() {
-    setFeishuBusy(true);
+    if (feishuLocked || feishuDirty || !savedFeishu?.hasWebhook) return;
+    setFeishuAction('test');
     setFeishuMessage('');
+    let feedback = '未收到测试请求的确认，请先查看飞书群消息，避免重复发送。';
     try {
-      const res = await fetch('/api/feishu/test', { method: 'POST' });
-      const data = (await res.json()) as { ok?: boolean; message?: string };
-      if (!res.ok) throw new Error(data.message || '发送测试消息失败');
-      setFeishuMessage(data.message || '飞书测试卡片发送成功，请查看飞书群消息');
-    } catch (err) {
-      setFeishuMessage(err instanceof Error ? err.message : '发送测试卡片失败');
-    } finally {
-      setFeishuBusy(false);
+      const res = await fetch('/api/feishu/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedVersion: savedFeishu.version }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (res.status === 409) {
+        setFeishuAction(null);
+        return feishuConflict();
+      }
+      const data = await res.json() as { ok?: boolean; message?: string };
+      if (res.ok && data?.ok === true) feedback = typeof data.message === 'string' ? data.message : '测试卡片已发送';
+      else if (typeof data?.message === 'string' && res.status < 500) feedback = data.message;
+    } catch {
+      // 断连时只读取最近的结果，不重发测试卡片。
     }
+    await loadFeishu(undefined, feedback);
   }
 
   return (
@@ -1894,12 +1182,13 @@ function App() {
         <TaobaoVerificationDialog
           key={productVerification.token}
           token={productVerification.token}
-          onDismiss={message => {
+          onDismiss={(message, recheck) => {
             setProductVerification(null);
-            setResult(message || '');
+            setResult(message);
+            if (recheck) void forceSync();
           }}
           onCollected={product => {
-            applyCollectedProduct(product);
+            applyCollectedProduct(product, productVerification.clearInput);
             if (productVerification.clearInput) setUrl('');
             setProductVerification(null);
             setResult(product.message || '商品采集完成');
@@ -1929,7 +1218,7 @@ function App() {
             className={`sidebar-nav-btn ${activePage === 'home' ? 'active' : ''}`}
             onClick={() => setActivePage('home')}
           >
-            <span className="nav-btn-label">主页 · 商品监控</span>
+            <span className="nav-btn-label">商品监控</span>
             <span className="nav-btn-count">{products.length}</span>
           </button>
 
@@ -1939,10 +1228,10 @@ function App() {
             className={`sidebar-nav-btn ${activePage === 'sessions' ? 'active' : ''}`}
             onClick={() => setActivePage('sessions')}
           >
-            <span className="nav-btn-label">平台账号与服务端会话</span>
+            <span className="nav-btn-label">平台账号</span>
             <i
               className={`apple-dot ${
-                jdSession?.state === 'logged_in' || tbSession?.state === 'logged_in' ? 'green' : 'gray'
+                (jd.saved && !jd.readFailed) || (taobao.saved && !taobao.readFailed) ? 'green' : 'gray'
               }`}
             />
           </button>
@@ -1952,38 +1241,39 @@ function App() {
             className={`sidebar-nav-btn ${activePage === 'feishu' ? 'active' : ''}`}
             onClick={() => setActivePage('feishu')}
           >
-            <span className="nav-btn-label">飞书 Webhook 推送设置</span>
-            <i className={`apple-dot ${feishuConfig.webhookUrl && feishuConfig.enabled ? 'green' : 'gray'}`} />
+            <span className="nav-btn-label">飞书提醒</span>
+            <i className={`apple-dot ${feishuEnabled ? 'green' : 'gray'}`} />
           </button>
         </nav>
 
         <div className="sidebar-footer">
           <div className="sidebar-status-row">
-            <span>后端服务</span>
-            <span className="status-inline">
-              <i className={`apple-dot ${status === '服务在线' ? 'green' : 'gray'}`} />
-              {status}
+            <span>列表同步</span>
+            <span className="status-inline" title={syncedAt ? `上次同步成功于 ${syncedAt.toLocaleString('zh-CN')}` : undefined}>
+              <i className={`apple-dot ${syncedAt && !listError ? 'green' : 'gray'}`} />
+              {listError ? '同步失败' : syncedAt
+                ? syncedAt.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '等待同步'}
             </span>
           </div>
           <div className="sidebar-status-row">
-            <span>京东登录态</span>
+            <span>京东</span>
             <span className="status-inline">
-              <i className={`apple-dot ${jdSession?.state === 'logged_in' ? 'green' : 'gray'}`} />
-              {jdSession?.state === 'logged_in' ? jdSession.nickname || '已登录' : jdSession?.state === 'unverified' ? '待复核' : '未登录'}
+              <i className={`apple-dot ${jd.session?.state === 'logged_in' && !jd.readFailed ? 'green' : 'gray'}`} />
+              {jd.status}
             </span>
           </div>
           <div className="sidebar-status-row">
-            <span>淘宝登录态</span>
+            <span>淘宝 / 天猫</span>
             <span className="status-inline">
-              <i className={`apple-dot ${tbSession?.state === 'logged_in' ? 'green' : 'gray'}`} />
-              {tbSession?.state === 'logged_in' ? tbSession.nickname || '已登录' : '未登录'}
+              <i className={`apple-dot ${taobao.saved && !taobao.readFailed ? 'green' : 'gray'}`} />
+              {taobao.status}
             </span>
           </div>
           <div className="sidebar-status-row">
             <span>飞书通知</span>
             <span className="status-inline">
-              <i className={`apple-dot ${feishuConfig.webhookUrl && feishuConfig.enabled ? 'green' : 'gray'}`} />
-              {feishuConfig.webhookUrl && feishuConfig.enabled ? '已开启' : '未配置'}
+              <i className={`apple-dot ${feishuEnabled ? 'green' : 'gray'}`} />
+              {feishuStatus}
             </span>
           </div>
         </div>
@@ -1994,14 +1284,14 @@ function App() {
         <header className="content-header">
           <div className="header-titles">
             <h1>
-              {activePage === 'home' && '商品实时价格监控'}
-              {activePage === 'sessions' && '平台账号与服务端会话'}
+              {activePage === 'home' && '商品价格监控'}
+              {activePage === 'sessions' && '平台账号'}
               {activePage === 'feishu' && '飞书 Webhook 推送设置'}
             </h1>
             <p>
-              {activePage === 'home' && '粘贴京东或淘宝商品链接，自动抓取标价、优惠券、国家补贴与历史价格走势'}
-              {activePage === 'sessions' && '集中管理京东与淘宝登录凭证，所有 Cookie 持久保存在服务端本地'}
-              {activePage === 'feishu' && '配置飞书自定义机器人，实时接收商品降价、神券国补、下架与会话告警卡片'}
+              {activePage === 'home' && '每小时错峰巡检，按同一规格的上次有效到手价计算涨跌。'}
+              {activePage === 'sessions' && '登录凭据保存在部署设备上，服务端每 10 分钟尝试保活。'}
+              {activePage === 'feishu' && '接收降价、目标价达标、商品无货和京东登录失效提醒'}
             </p>
           </div>
         </header>
@@ -2013,41 +1303,51 @@ function App() {
               <form onSubmit={parse} className="apple-search-form">
                 <input
                   id="product-url"
+                  aria-label="商品链接或分享文案"
                   type="text"
                   required
+                  readOnly={busy}
                   value={url}
                   onChange={event => setUrl(event.target.value)}
-                  placeholder="粘贴京东、淘宝或天猫商品链接（支持 3.cn 等分享短链），自动解析标价、优惠券与国家补贴..."
+                  placeholder="粘贴京东、淘宝或天猫商品链接或分享文案"
                 />
-                <button type="submit" disabled={busy} className="apple-btn-primary">
+                <button type="submit" disabled={!canAddProduct} className="apple-btn-primary">
                   {busy ? '正在采集…' : '添加监控'}
                 </button>
               </form>
               {result && (
-                <div className="apple-notice" role="status">
-                  {result}
+                <div className="apple-notice">
+                  <span role="status">{result}</span>
+                  <button className="text-action" type="button" aria-label="关闭提示" onClick={() => setResult('')}>关闭</button>
                 </div>
               )}
             </section>
 
-            <section className="apple-main-split">
-              <aside className="apple-surface sidebar-surface">
+            <section className={`apple-main-split ${products.length === 0 ? 'empty-list' : ''}`}>
+              <aside id="watchlist" className="apple-surface sidebar-surface">
                 <div className="surface-header">
                   <h2>关注列表</h2>
                   <span className="surface-count">
-                    {filteredWatchlist.length} / {products.length} 件商品
+                    {filteredWatchlist.length} / {products.length} 件
+                    <button type="button" className="text-action" disabled={listLoading} onClick={() => void sync()}
+                      title="只同步已保存的记录，不会重新采集商品">
+                      {listLoading ? '同步中…' : '同步列表'}
+                    </button>
                   </span>
                 </div>
+                {listError && <div className="sync-error" role="alert">
+                  {listError}{products.length > 0 && '，以下为上次同步的记录'}
+                </div>}
 
                 {/* 关注列表搜索框与降价状态筛选栏 */}
-                <div className="watchlist-toolbar">
+                {products.length > 0 && <div className="watchlist-toolbar">
                   <div className="watchlist-search-box">
                     <input
                       type="text"
                       value={watchSearch}
                       onChange={e => setWatchSearch(e.target.value)}
-                      placeholder="搜索商品名称、店铺、规格或 SKU..."
-                      aria-label="搜索关注商品"
+                      placeholder="搜索商品、规格、SKU 或详情链接"
+                      aria-label="按商品、店铺、规格、SKU 或详情链接搜索"
                     />
                     {watchSearch && (
                       <button
@@ -2060,692 +1360,150 @@ function App() {
                     )}
                   </div>
 
-                  <div className="apple-segmented full-width">
-                    <button
-                      type="button"
-                      className={watchFilter === 'all' ? 'active' : ''}
-                      onClick={() => setWatchFilter('all')}
-                    >
-                      全部 ({watchCounts.all})
-                    </button>
-                    <button
-                      type="button"
-                      className={watchFilter === 'dropped' ? 'active' : ''}
-                      onClick={() => setWatchFilter('dropped')}
-                    >
-                      已降价 ({watchCounts.dropped})
-                    </button>
-                    <button
-                      type="button"
-                      className={watchFilter === 'unchanged' ? 'active' : ''}
-                      onClick={() => setWatchFilter('unchanged')}
-                    >
-                      未降价 ({watchCounts.unchanged})
-                    </button>
-                    <button
-                      type="button"
-                      className={watchFilter === 'low' ? 'active' : ''}
-                      onClick={() => setWatchFilter('low')}
-                    >
-                      史低 ({watchCounts.low})
-                    </button>
+                  <div className="apple-segmented full-width" role="group" aria-label="按价格或监控状态筛选">
+                    {filters.map(([filter, label]) => (
+                      <button key={filter} type="button" aria-pressed={watchFilter === filter}
+                        className={watchFilter === filter ? 'active' : ''} onClick={() => setWatchFilter(filter)}>
+                        {label} {searchResults.filter(item => matchesFilter(item, filter)).length}
+                      </button>
+                    ))}
                   </div>
-                </div>
+                </div>}
 
                 {products.length === 0 ? (
-                  <div className="apple-empty">
-                    <p>暂无监控商品</p>
-                    <span>在上方粘贴京东或淘宝商品链接即可开始追踪价格走势</span>
+                  <div className="apple-empty" role="status">
+                    {listLoading ? '正在读取关注列表…' : listError ? '请稍后重新同步列表' : <>
+                      <p>还没有监控商品</p>
+                      <span>在上方粘贴商品链接，从首次采集开始记录价格。</span>
+                    </>}
                   </div>
                 ) : filteredWatchlist.length === 0 ? (
-                  <div className="apple-empty">
-                    <p>未找到匹配商品</p>
-                    <span>没有符合当前搜索词或筛选条件的关注商品</span>
-                    <div style={{ marginTop: '12px' }}>
-                      <button
-                        type="button"
-                        className="apple-btn-secondary sm"
-                        onClick={() => {
-                          setWatchSearch('');
-                          setWatchFilter('all');
-                        }}
-                      >
-                        重置搜索与筛选
-                      </button>
-                    </div>
+                  <div className="apple-empty" role="status">
+                    {searchResults.length > 0 ? (
+                      <>
+                        <p>当前筛选下没有商品</p>
+                        {watchSearch.trim() && <span>有 {searchResults.length} 件商品符合搜索词，均被当前筛选隐藏。</span>}
+                        <div style={{ marginTop: '12px' }}>
+                          <button type="button" className="apple-btn-secondary sm" onClick={() => setWatchFilter('all')}>
+                            {watchSearch.trim() ? '查看全部匹配商品' : '查看全部商品'}
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <p>未找到匹配商品</p>
+                        <span>{/https?:\/\//i.test(watchSearch)
+                          ? '请使用商品详情页链接或 SKU 搜索，分享短链无法直接匹配。'
+                          : '试试更短的关键词，或用空格分隔商品名和规格。'}</span>
+                        <div style={{ marginTop: '12px' }}>
+                          <button type="button" className="apple-btn-secondary sm" onClick={() => setWatchSearch('')}>清空搜索</button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 ) : (
                   <div className="apple-list">
-                    {filteredWatchlist.map(item => {
-                      const isSelected = selectedProduct?.key === item.key;
-                      const isLoading = productActionBusy === item.key;
-                      const dropped = isProductDropped(item);
-                      const dropDiff = Math.max(
-                        item.lastDropAmount,
-                        item.finalPrice === null ? 0 : item.pagePrice - item.finalPrice,
-                      );
-                      return (
-                        <div
-                          key={item.key}
-                          className={`apple-list-item ${isSelected ? 'active' : ''}`}
-                          onClick={() => setSelectedKey(item.key)}
-                        >
-                          <div className="item-row-top">
-                            {item.imageUrl ? (
-                              <img src={item.imageUrl} alt={item.title} className="item-thumb" />
-                            ) : (
-                              <div className="item-thumb placeholder">{item.platformLabel || '商品'}</div>
-                            )}
-
-                            <div className="item-info">
-                              <div className="item-tags">
-                                <span className="platform-text">
-                                  {item.platformLabel || (item.platform === 'jd' ? '京东' : '淘宝')}
-                                </span>
-                                <span className="dot-sep">·</span>
-                                <span className={item.priceHistory.length === 0 ? 'status-text' : item.inStock ? 'status-text green' : 'status-text red'}>
-                                  {item.stockText}
-                                </span>
-                                {dropped ? (
-                                  <span className="apple-badge green">
-                                    已降 ¥{dropDiff.toFixed(0)}
-                                  </span>
-                                ) : (
-                                  <span className="apple-badge neutral">{item.finalPrice === null ? '到手价待采集' : '未降价'}</span>
-                                )}
-                                {isAtHistoricLow(item) && (
-                                  <span className="apple-badge blue">史低</span>
-                                )}
-                              </div>
-                              <h3 title={item.title}>{item.title}</h3>
-                              <p className="item-sub">
-                                {item.shopName} · {item.spec}
-                              </p>
-                            </div>
-
-                            <div className="item-price-box">
-                              <strong className="sf-mono item-final">
-                                {item.finalPrice !== null ? `¥${formatPrice(item.finalPrice)}`
-                                  : item.priceHistory.length > 0 ? `标价 ¥${formatPrice(item.pagePrice)}` : '待采集'}
-                              </strong>
-                              {item.finalPrice !== null && item.priceHistory.length > 0 &&
-                                <del className="sf-mono item-origin">¥{formatPrice(item.pagePrice)}</del>}
-                              {item.hasSubsidy && item.subsidyDiscount > 0 && (
-                                <span className="item-subsidy-pill">国补 -¥{item.subsidyDiscount}</span>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="item-row-bottom" onClick={e => e.stopPropagation()}>
-                            <div className="item-coupons">
-                              {item.coupons.slice(0, 2).map((c, idx) => (
-                                <span key={idx} className="coupon-tag">
-                                  {c}
-                                </span>
-                              ))}
-                            </div>
-                            <div className="item-actions">
-                              <button type="button" disabled={isLoading} onClick={() => refreshProduct(item)}>
-                                刷新价格
-                              </button>
-                              <button
-                                type="button"
-                                className="danger-text"
-                                disabled={isLoading}
-                                onClick={() => removeProduct(item)}
-                              >
-                                移除
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
+                    {filteredWatchlist.map(item => (
+                      <WatchlistRow
+                        key={item.key}
+                        item={item}
+                        selected={selectedProduct?.key === item.key}
+                        disabled={changingProducts}
+                        action={productAction?.key === item.key ? productAction.kind : undefined}
+                        onSelect={focusDetails => selectProduct(item.key, focusDetails)}
+                        onRefresh={() => void refreshProduct(item)}
+                        onToggle={() => void toggleMonitoring(item)}
+                        onRemove={() => void removeProduct(item)}
+                      />
+                    ))}
                   </div>
                 )}
               </aside>
 
-              <div className="apple-surface detail-surface">
-                {selectedProduct ? (
-                  <>
-                    <div className="detail-top-bar">
-                      <div className="detail-heading">
-                        <div className="detail-caption">
-                          <span>{selectedProduct.platformLabel || '京东'}</span>
-                          <span>·</span>
-                          <span className="sf-mono">SKU {selectedProduct.id}</span>
-                          <span>·</span>
-                          <span>{selectedProduct.shopName}</span>
-                          <span>·</span>
+              {selectedProduct && (
+                <div ref={detailsRef} tabIndex={-1} className="apple-surface detail-surface"
+                  role="region" aria-labelledby="product-title">
+                  <div className="detail-top-bar">
+                    <div className="detail-heading">
+                      <div className="detail-caption">
+                        <a className="back-to-list" href="#selected-watch-item">返回列表</a>
+                        <span>{selectedProduct.platformLabel || selectedProduct.platform}</span>
+                        <span className="sf-mono">
+                          {selectedProduct.skuId ? `SKU ${selectedProduct.skuId}` : `商品 ID ${selectedProduct.id}`}
+                        </span>
+                        <span>{selectedProduct.shopName}</span>
+                        {!selectedProduct.pausedAt && !selectedProduct.awaitingRefresh && !selectedProduct.lastCollectionError && (
                           <span className={selectedProduct.priceHistory.length === 0 ? 'status-text' : selectedProduct.inStock ? 'status-text green' : 'status-text red'}>
                             {selectedProduct.stockText}
                           </span>
-                        </div>
-                        <h1>{selectedProduct.title}</h1>
+                        )}
                       </div>
-                      <div className="detail-btns">
-                        <button
-                          type="button"
-                          className="apple-btn-secondary"
-                          disabled={productActionBusy === selectedProduct.key}
-                          onClick={() => refreshProduct(selectedProduct)}
-                        >
-                          立即刷新价格
-                        </button>
-                        <a
-                          href={selectedProduct.canonicalUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="apple-btn-primary"
-                        >
-                          前往商品页
-                        </a>
+                      <h2 id="product-title">{selectedProduct.title}</h2>
+                      <div className="detail-meta">
+                        <span>{selectedProduct.spec}</span>
+                        <span>{selectedProduct.priceHistory.length
+                          ? `上次采集 ${new Date(selectedProduct.updatedAt).toLocaleString('zh-CN')}`
+                          : selectedProduct.pausedAt ? '暂无采集记录' : '链接已保存，等待首次采集'}</span>
+                        {!selectedProduct.pausedAt && (
+                          <button type="button" className="text-action" disabled={changingProducts}
+                            onClick={() => void toggleMonitoring(selectedProduct)}>暂停监控</button>
+                        )}
                       </div>
                     </div>
-
-                    <ApplePriceDetail product={selectedProduct} />
-                  </>
-                ) : (
-                  <div className="apple-empty large">
-                    <p>选择或添加一件商品</p>
-                    <span>在此查看页面标价、优惠券折算、国家补贴到手价及历史走势折线图</span>
+                    <div className="detail-btns">
+                      <button
+                        type="button"
+                        className="apple-btn-secondary"
+                        disabled={changingProducts}
+                        onClick={() => selectedProduct.pausedAt ? toggleMonitoring(selectedProduct) : refreshProduct(selectedProduct)}
+                      >
+                        {selectedProduct.pausedAt ? '恢复监控' :
+                          productAction?.key === selectedProduct.key && productAction.kind === 'refresh' ? '刷新中…' : '刷新价格'}
+                      </button>
+                      <a
+                        href={selectedProduct.canonicalUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="apple-btn-primary"
+                      >
+                        前往商品页
+                      </a>
+                    </div>
                   </div>
-                )}
-              </div>
+                  {selectedProduct.pausedAt ? (
+                    <div className="apple-callout" role="status">
+                      已于 {new Date(selectedProduct.pausedAt).toLocaleString('zh-CN')} 暂停巡检和提醒。
+                      {selectedProduct.targetPrice != null && `保留目标价 ¥${formatPrice(selectedProduct.targetPrice)}。`}
+                    </div>
+                  ) : selectedProduct.lastCollectionError ? (
+                    <p className="collection-error" role="status">
+                      {selectedProduct.lastAutomaticCollectionAt && `${new Date(selectedProduct.lastAutomaticCollectionAt).toLocaleString('zh-CN')} · `}
+                      自动巡检未成功 · {selectedProduct.lastCollectionError}
+                      {selectedProduct.priceHistory.length > 0 && '。下方保留上次采集的价格。'}
+                    </p>
+                  ) : selectedProduct.awaitingRefresh && (
+                    <div className="apple-callout" role="status">已恢复监控。当前显示暂停前的记录，可点击「刷新价格」或等待下次巡检。</div>
+                  )}
+                  {!selectedProduct.pausedAt && <PriceTarget key={selectedProduct.key + selectedProduct.createdAt}
+                    product={selectedProduct} enabled={priceAlertsEnabled}
+                    retryPending={Boolean(priceAlertsEnabled && selectedProduct.targetRetryVersion === savedFeishu?.version)}
+                    disabled={changingProducts} onSave={targetPrice => saveProductSetting(selectedProduct, { targetPrice })}
+                    onSettings={() => {
+                      setActivePage('feishu');
+                      window.scrollTo(0, 0);
+                    }} />}
+                  <ApplePriceDetail product={selectedProduct} />
+                </div>
+              )}
+
             </section>
           </main>
         )}
 
-        {/* 页面 2：平台账号与服务端会话（分为上下两排：第一排京东，第二排淘宝） */}
         {activePage === 'sessions' && (
           <main className="page-body sessions-rows">
-            {/* 第一排：京东 (JD.com) */}
-            <section className="apple-surface settings-surface">
-              <div className="surface-header">
-                <div>
-                  <h2>京东 (JD.com) 平台账号与服务端长效会话</h2>
-                  <p>支持网页内二维码扫码或手机号短信验证码登录，Cookie 长期保存在服务端并每 10 分钟自动保活</p>
-                </div>
-                <span className={`apple-badge ${jdSession?.state === 'logged_in' ? 'green' : 'neutral'}`}>
-                  {jdSession?.state === 'logged_in' ? '已登录' : jdSession?.state === 'unverified' ? '待复核' : '未登录'}
-                </span>
-              </div>
-
-              <div className="settings-body">
-                <div className="apple-callout" role="status">
-                  {jdMessage}
-                </div>
-
-                <div className="apple-account-group">
-                  <div className="account-cells">
-                    <div className="account-cell">
-                      <span>京东昵称</span>
-                      <strong>{jdSession?.nickname || '未登录'}</strong>
-                    </div>
-                    <div className="account-cell">
-                      <span>账号标识 (PIN)</span>
-                      <strong className="sf-mono">{jdSession?.state === 'logged_in' ? jdSession.pin : '—'}</strong>
-                    </div>
-                    <div className="account-cell">
-                      <span>已持久化 Cookie</span>
-                      <strong className="sf-mono">{jdSession?.cookieCount ?? 0} 项</strong>
-                    </div>
-                    <div className="account-cell">
-                      <span>服务端保活机制</span>
-                      <strong>{jdSession?.state === 'logged_in' ? '每 10 分钟检查会话' : '登录后自动开启'}</strong>
-                    </div>
-                  </div>
-
-                  <div className="button-group">
-                    {jdSession?.state === 'logged_in' && (
-                      <button
-                        type="button"
-                        className="apple-btn-primary sm"
-                        disabled={jdBusy}
-                        onClick={keepAliveJd}
-                      >
-                        立即保活刷新
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="apple-btn-secondary sm"
-                      disabled={jdBusy}
-                      onClick={checkJdSession}
-                    >
-                      检查京东状态
-                    </button>
-                    <button
-                      type="button"
-                      className="apple-btn-secondary sm"
-                      disabled={jdBusy}
-                      onClick={() => {
-                        setAuthTab('mobile');
-                        setShowJdAuthPanel(true);
-                      }}
-                    >
-                      {jdSession?.mobileLoginReady ? '重新登录京东手机版' : '登录京东手机版'}
-                    </button>
-                    <button
-                      type="button"
-                      className="apple-btn-secondary sm"
-                      disabled={jdBusy}
-                      onClick={() => {
-                        setShowJdAuthPanel(prev => !prev);
-                        if (!showJdAuthPanel && authTab === 'qrcode' && !jdQr) {
-                          void startJdQrLogin();
-                        }
-                      }}
-                    >
-                      {showJdAuthPanel
-                        ? '收起京东登录面板'
-                        : jdSession?.state === 'logged_in'
-                          ? '切换京东账号'
-                          : '展开京东扫码 / 验证码登录'}
-                    </button>
-                    {(jdSession?.state === 'logged_in' || jdSession?.mobileLoginReady) && (
-                      <button
-                        type="button"
-                        className="apple-btn-danger sm"
-                        disabled={jdBusy}
-                        onClick={logoutJdSession}
-                      >
-                        退出京东账号
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {(showJdAuthPanel || (jdSession?.state !== 'logged_in' && !jdSession?.mobileLoginReady)) && (
-                  <div className="apple-auth-group">
-                    <div className="apple-segmented">
-                      <button
-                        type="button"
-                        className={authTab === 'qrcode' ? 'active' : ''}
-                        onClick={() => {
-                          setAuthTab('qrcode');
-                          if (!jdQr) void startJdQrLogin();
-                        }}
-                      >
-                        京东 App 扫码登录
-                      </button>
-                      <button
-                        type="button"
-                        className={authTab === 'sms' ? 'active' : ''}
-                        onClick={() => setAuthTab('sms')}
-                      >
-                        手机号短信验证码登录
-                      </button>
-                      <button
-                        type="button"
-                        className={authTab === 'remote' ? 'active' : ''}
-                        onClick={() => setAuthTab('remote')}
-                      >
-                        云端实时画面（过人机验证 / 可视化登录）
-                      </button>
-                      <button
-                        type="button"
-                        className={authTab === 'mobile' ? 'active' : ''}
-                        onClick={() => setAuthTab('mobile')}
-                      >
-                        京东手机版
-                      </button>
-                    </div>
-
-                    {authTab === 'qrcode' ? (
-                      <div className="apple-qr-panel">
-                        {!jdQr?.qrImage ? (
-                          <div className="button-group">
-                            <button
-                              type="button"
-                              className="apple-btn-primary sm"
-                              disabled={jdBusy}
-                              onClick={startJdQrLogin}
-                            >
-                              获取京东登录二维码
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="qr-card-row">
-                            <div className="qr-image-frame">
-                              <img src={jdQr.qrImage} alt="京东扫码登录" width={138} height={138} />
-                              {['qr_expired', 'qr_cancelled'].includes(jdQr.state) && (
-                                <div className="qr-mask-layer">
-                                  <span>{jdQr.state === 'qr_expired' ? '二维码已过期' : '已取消扫码'}</span>
-                                  <button
-                                    type="button"
-                                    className="apple-btn-primary sm"
-                                    onClick={startJdQrLogin}
-                                  >
-                                    刷新
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                            <div className="qr-copy">
-                              <strong>使用京东 App 扫码登录</strong>
-                              <p>{jdQr.message}</p>
-                              <span>手机确认后二维码将立即自动关闭；若触发异地人机验证将自动切至云端实时画面。</span>
-                              <div className="button-group">
-                                <button
-                                  type="button"
-                                  className="apple-btn-secondary sm"
-                                  disabled={jdBusy}
-                                  onClick={startJdQrLogin}
-                                >
-                                  刷新二维码
-                                </button>
-                                <button
-                                  type="button"
-                                  className="apple-btn-secondary sm"
-                                  disabled={jdBusy}
-                                  onClick={() => setAuthTab('remote')}
-                                >
-                                  打开云端实时画面
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    ) : authTab === 'sms' ? (
-                      <form className="apple-sms-form" onSubmit={submitJdSmsLogin}>
-                        <div className="sms-grid-row">
-                          <div className="apple-field">
-                            <label htmlFor="jd-phone">京东绑定手机号</label>
-                            <div className="field-inline">
-                              <input
-                                id="jd-phone"
-                                type="tel"
-                                maxLength={11}
-                                required
-                                value={mobileInput}
-                                onChange={e => setMobileInput(e.target.value)}
-                                placeholder="输入 11 位手机号"
-                              />
-                              <button
-                                type="button"
-                                className="apple-btn-secondary"
-                                disabled={jdBusy || smsCountdown > 0}
-                                onClick={sendJdSmsCode}
-                              >
-                                {smsCountdown > 0 ? `${smsCountdown}s 后重发` : '获取验证码'}
-                              </button>
-                            </div>
-                          </div>
-
-                          <div className="apple-field">
-                            <label htmlFor="jd-code">短信验证码</label>
-                            <div className="field-inline">
-                              <input
-                                id="jd-code"
-                                type="text"
-                                maxLength={6}
-                                required
-                                value={smsCodeInput}
-                                onChange={e => setSmsCodeInput(e.target.value)}
-                                placeholder="输入 6 位短信验证码"
-                              />
-                              <button type="submit" className="apple-btn-primary" disabled={jdBusy}>
-                                {jdBusy ? '登录中…' : '登录并保存'}
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      </form>
-                    ) : (
-                      <RemoteBrowserViewport
-                        key={authTab}
-                        platform="jd"
-                        jdMobile={authTab === 'mobile'}
-                        initialFrame={authTab === 'mobile' ? null : jdRemoteFrame}
-                        onMessage={msg => setJdMessage(msg)}
-                        onLoggedIn={session => {
-                          setJdSession(session);
-                          setJdQr(null);
-                          setShowJdAuthPanel(false);
-                          setJdMessage(session.message);
-                        }}
-                      />
-                    )}
-                  </div>
-                )}
-              </div>
-            </section>
-
-            {/* 第二排：淘宝 / 天猫 (Taobao / Tmall) —— 与京东完全一致的网页内直接扫码 + 手机号短信验证码双登录 */}
-            <section className="apple-surface settings-surface">
-              <div className="surface-header">
-                <div>
-                  <h2>淘宝 / 天猫 (Taobao / Tmall) 平台账号与服务端长效会话</h2>
-                  <p>支持网页内二维码扫码或手机号短信验证码登录，Cookie 长期保存在服务端并每 10 分钟自动保活</p>
-                </div>
-                <span className={`apple-badge ${tbSession?.state === 'logged_in' ? 'green' : 'neutral'}`}>
-                  {tbSession?.state === 'logged_in' ? '已登录' : '未登录'}
-                </span>
-              </div>
-
-              <div className="settings-body">
-                <div className="apple-callout" role="status">
-                  {tbMessage}
-                </div>
-
-                <div className="apple-account-group">
-                  <div className="account-cells">
-                    <div className="account-cell">
-                      <span>淘宝昵称</span>
-                      <strong>{tbSession?.state === 'logged_in' ? tbSession.nickname : '未登录'}</strong>
-                    </div>
-                    <div className="account-cell">
-                      <span>账号标识 (UID)</span>
-                      <strong className="sf-mono">{tbSession?.state === 'logged_in' ? tbSession.pin : '—'}</strong>
-                    </div>
-                    <div className="account-cell">
-                      <span>已持久化 Cookie</span>
-                      <strong className="sf-mono">{tbSession?.cookieCount ?? 0} 项</strong>
-                    </div>
-                    <div className="account-cell">
-                      <span>服务端保活机制</span>
-                      <strong>{tbSession?.state === 'logged_in' ? '每 10 分钟检查会话' : '登录后自动开启'}</strong>
-                    </div>
-                  </div>
-
-                  <div className="button-group">
-                    {tbSession?.state === 'logged_in' && (
-                      <button
-                        type="button"
-                        className="apple-btn-primary sm"
-                        disabled={tbBusy}
-                        onClick={keepAliveTaobao}
-                      >
-                        立即保活刷新
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="apple-btn-secondary sm"
-                      disabled={tbBusy}
-                      onClick={checkTaobaoSession}
-                    >
-                      检查淘宝状态
-                    </button>
-                    <button
-                      type="button"
-                      className="apple-btn-secondary sm"
-                      disabled={tbBusy}
-                      onClick={() => {
-                        setShowTbAuthPanel(prev => !prev);
-                        if (!showTbAuthPanel && tbAuthTab === 'qrcode' && !tbQr) {
-                          void startTaobaoQrLogin();
-                        }
-                      }}
-                    >
-                      {showTbAuthPanel
-                        ? '收起淘宝登录面板'
-                        : tbSession?.state === 'logged_in'
-                          ? '切换淘宝账号'
-                          : '展开淘宝扫码 / 验证码登录'}
-                    </button>
-                    {tbSession?.state === 'logged_in' && (
-                      <button
-                        type="button"
-                        className="apple-btn-danger sm"
-                        disabled={tbBusy}
-                        onClick={logoutTaobaoSession}
-                      >
-                        退出淘宝账号
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {(tbSession?.state !== 'logged_in' || showTbAuthPanel) && (
-                  <div className="apple-auth-group">
-                    <div className="apple-segmented">
-                      <button
-                        type="button"
-                        className={tbAuthTab === 'qrcode' ? 'active' : ''}
-                        onClick={() => {
-                          setTbAuthTab('qrcode');
-                          if (!tbQr) void startTaobaoQrLogin();
-                        }}
-                      >
-                        淘宝 App 扫码登录
-                      </button>
-                      <button
-                        type="button"
-                        className={tbAuthTab === 'sms' ? 'active' : ''}
-                        onClick={() => setTbAuthTab('sms')}
-                      >
-                        手机号短信验证码登录
-                      </button>
-                      <button
-                        type="button"
-                        className={tbAuthTab === 'remote' ? 'active' : ''}
-                        onClick={() => setTbAuthTab('remote')}
-                      >
-                        云端实时画面（过人机验证 / 可视化登录）
-                      </button>
-                    </div>
-
-                    {tbAuthTab === 'qrcode' ? (
-                      <div className="apple-qr-panel">
-                        {!tbQr?.qrImage ? (
-                          <div className="button-group">
-                            <button
-                              type="button"
-                              className="apple-btn-primary sm"
-                              disabled={tbBusy}
-                              onClick={startTaobaoQrLogin}
-                            >
-                              获取淘宝登录二维码
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="qr-card-row">
-                            <div className="qr-image-frame">
-                              <img src={tbQr.qrImage} alt="淘宝扫码登录" width={138} height={138} />
-                              {['qr_expired', 'qr_cancelled'].includes(tbQr.state) && (
-                                <div className="qr-mask-layer">
-                                  <span>{tbQr.state === 'qr_expired' ? '二维码已过期' : '已取消扫码'}</span>
-                                  <button
-                                    type="button"
-                                    className="apple-btn-primary sm"
-                                    onClick={startTaobaoQrLogin}
-                                  >
-                                    刷新
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                            <div className="qr-copy">
-                              <strong>使用手机淘宝 App 扫码登录</strong>
-                              <p>{tbQr.message}</p>
-                              <span>手机确认后二维码将立即自动关闭，登录态持久保存于服务端。</span>
-                              <div className="button-group">
-                                <button
-                                  type="button"
-                                  className="apple-btn-secondary sm"
-                                  disabled={tbBusy}
-                                  onClick={startTaobaoQrLogin}
-                                >
-                                  刷新二维码
-                                </button>
-                                <button
-                                  type="button"
-                                  className="apple-btn-secondary sm"
-                                  disabled={tbBusy}
-                                  onClick={() => setTbAuthTab('remote')}
-                                >
-                                  打开云端实时画面
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    ) : tbAuthTab === 'sms' ? (
-                      <form className="apple-sms-form" onSubmit={submitTaobaoSmsLogin}>
-                        <div className="sms-grid-row">
-                          <div className="apple-field">
-                            <label htmlFor="tb-phone">淘宝绑定手机号</label>
-                            <div className="field-inline">
-                              <input
-                                id="tb-phone"
-                                type="tel"
-                                maxLength={11}
-                                required
-                                value={tbMobileInput}
-                                onChange={e => setTbMobileInput(e.target.value)}
-                                placeholder="输入 11 位手机号"
-                              />
-                              <button
-                                type="button"
-                                className="apple-btn-secondary"
-                                disabled={tbBusy || tbSmsCountdown > 0}
-                                onClick={sendTaobaoSmsCode}
-                              >
-                                {tbSmsCountdown > 0 ? `${tbSmsCountdown}s 后重发` : '获取验证码'}
-                              </button>
-                            </div>
-                          </div>
-
-                          <div className="apple-field">
-                            <label htmlFor="tb-code">短信验证码</label>
-                            <div className="field-inline">
-                              <input
-                                id="tb-code"
-                                type="text"
-                                maxLength={6}
-                                required
-                                value={tbSmsCodeInput}
-                                onChange={e => setTbSmsCodeInput(e.target.value)}
-                                placeholder="输入收到的短信验证码"
-                              />
-                              <button type="submit" className="apple-btn-primary" disabled={tbBusy}>
-                                {tbBusy ? '登录中…' : '登录并保存'}
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      </form>
-                    ) : (
-                      <RemoteBrowserViewport
-                        platform="taobao"
-                        initialFrame={tbRemoteFrame}
-                        onMessage={msg => setTbMessage(msg)}
-                        onLoggedIn={session => {
-                          setTbSession(session);
-                          setTbQr(null);
-                          setShowTbAuthPanel(false);
-                          setTbMessage(session.message);
-                        }}
-                      />
-                    )}
-                  </div>
-                )}
-              </div>
-            </section>
+            <AccountPanel account={jd} />
+            <AccountPanel account={taobao} />
           </main>
         )}
 
@@ -2755,111 +1513,158 @@ function App() {
             <section className="apple-surface settings-surface">
               <div className="surface-header">
                 <div>
-                  <h2>飞书群自定义机器人 Webhook 设置</h2>
-                  <p>当监控商品降价、新出大额优惠券与国家补贴、商品下架或平台登录态失效时，实时推送飞书富文本卡片</p>
+                  <h2>飞书群自定义机器人</h2>
+                  <p>已保存的地址和密钥不会显示。留空保留原值，填写新值后保存即可替换。</p>
                 </div>
                 <span
-                  className={`apple-badge ${feishuConfig.webhookUrl && feishuConfig.enabled ? 'green' : 'neutral'}`}
+                  className={`apple-badge ${feishuEnabled ? 'green' : 'neutral'}`}
                 >
-                  {feishuConfig.webhookUrl && feishuConfig.enabled ? '已开启' : '未配置'}
+                  {feishuStatus}
                 </span>
               </div>
 
-              <form className="settings-body" onSubmit={saveFeishu}>
+              {!savedFeishu ? (
+                <div className="settings-body" role="status">
+                  <div className="apple-callout">{feishuMessage || '正在读取飞书设置…'}</div>
+                  {feishuMessage && <div className="button-group">
+                    <button type="button" className="apple-btn-secondary sm" disabled={feishuBusy} onClick={() => loadFeishu()}>
+                      重新读取
+                    </button>
+                  </div>}
+                </div>
+              ) : (
+              <form className="settings-body" onSubmit={saveFeishu} autoComplete="off">
+                <FeishuPushStatus config={savedFeishu} />
                 <div className="sms-grid-row">
                   <div className="apple-field">
-                    <label htmlFor="feishu-url">飞书群自定义机器人 Webhook 地址</label>
+                    <label htmlFor="feishu-url">Webhook 地址{savedFeishu.hasWebhook && ' · 已保存'}</label>
                     <input
                       id="feishu-url"
-                      type="url"
-                      value={feishuConfig.webhookUrl}
-                      onChange={e => setFeishuConfig(prev => ({ ...prev, webhookUrl: e.target.value }))}
-                      placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                      type="password"
+                      autoComplete="new-password"
+                      disabled={feishuLocked || feishuConfig.clearWebhook}
+                      required={!savedFeishu.hasWebhook && !feishuConfig.clearSecret}
+                      value={feishuConfig.webhookUrl ?? ''}
+                      onChange={e => editFeishu({ webhookUrl: e.target.value })}
+                      placeholder={feishuConfig.clearWebhook ? '保存后移除机器人' : savedFeishu.hasWebhook
+                        ? '如需更换，请粘贴新地址' : 'https://open.feishu.cn/open-apis/bot/v2/hook/…'}
                     />
                   </div>
 
                   <div className="apple-field">
-                    <label htmlFor="feishu-key">签名校验密钥 Secret（选填）</label>
+                    <label htmlFor="feishu-key">签名密钥{savedFeishu.hasSecret ? ' · 已保存' : '（选填）'}</label>
                     <input
                       id="feishu-key"
                       type="password"
-                      value={feishuConfig.secret}
-                      onChange={e => setFeishuConfig(prev => ({ ...prev, secret: e.target.value }))}
-                      placeholder="对应飞书机器人安全设置中的签名密钥，未开启可留空"
+                      autoComplete="new-password"
+                      disabled={feishuLocked || feishuConfig.clearWebhook || feishuConfig.clearSecret}
+                      value={feishuConfig.secret ?? ''}
+                      onChange={e => editFeishu({ secret: e.target.value })}
+                      placeholder={feishuConfig.clearWebhook || feishuConfig.clearSecret ? '保存后清除密钥' : savedFeishu.hasSecret
+                        ? '如需更换，请粘贴新密钥' : '机器人开启签名校验时填写'}
                     />
                   </div>
                 </div>
+
+                {(savedFeishu.hasWebhook || savedFeishu.hasSecret) && (
+                  <div className="button-group">
+                    {savedFeishu.hasWebhook && <label className="status-inline">
+                      <input type="checkbox" disabled={feishuLocked || Boolean(feishuConfig.webhookUrl || feishuConfig.secret)}
+                        checked={Boolean(feishuConfig.clearWebhook)} onChange={e => editFeishu({ clearWebhook: e.target.checked })} />
+                      移除机器人和密钥
+                    </label>}
+                    {savedFeishu.hasSecret && <label className="status-inline">
+                      <input type="checkbox" disabled={feishuLocked || feishuConfig.clearWebhook || Boolean(feishuConfig.secret)}
+                        checked={Boolean(feishuConfig.clearSecret && !feishuConfig.clearWebhook)}
+                        onChange={e => editFeishu({ clearSecret: e.target.checked })} />
+                      仅清除签名密钥
+                    </label>}
+                  </div>
+                )}
+
+                {savedFeishu.hasSecret && feishuConfig.webhookUrl?.trim() && !feishuConfig.secret?.trim() &&
+                  !feishuConfig.clearSecret && (
+                    <div className="apple-callout">新地址将沿用原密钥。如果新机器人未开启签名校验，请勾选「仅清除签名密钥」。</div>
+                  )}
 
                 <div className="apple-check-group">
                   <label className="apple-check-row">
                     <div>
-                      <strong>启用飞书 Webhook 实时推送</strong>
-                      <p>总开关：开启后所有命中的价格与状态事件将自动推送到飞书群</p>
+                      <strong>启用自动推送</strong>
+                      <p>关闭后保留机器人和提醒选项，仍可手动发送测试卡片。</p>
                     </div>
                     <input
                       type="checkbox"
-                      checked={feishuConfig.enabled}
-                      onChange={e => setFeishuConfig(prev => ({ ...prev, enabled: e.target.checked }))}
+                      disabled={feishuLocked || feishuConfig.clearWebhook}
+                      checked={feishuConfig.enabled && !feishuConfig.clearWebhook}
+                      onChange={e => editFeishu({ enabled: e.target.checked })}
                     />
                   </label>
                   <label className="apple-check-row">
                     <div>
-                      <strong>商品降价 / 优惠券与国家补贴变动提醒</strong>
-                      <p>推送降价前价格 vs 当前最优到手价、直降金额与比例、优惠券与国补明细及史低价对比</p>
+                      <strong>降价与目标价提醒</strong>
+                      <p>有货且到手价低于上次有效报价时提醒。设置目标价后，只提醒首次达标或再次达标。飞书明确拒收时，下次巡检确认仍达标后补发一次。</p>
                     </div>
                     <input
                       type="checkbox"
+                      disabled={feishuLocked || feishuConfig.clearWebhook}
                       checked={feishuConfig.notifyOnPriceDrop}
-                      onChange={e => setFeishuConfig(prev => ({ ...prev, notifyOnPriceDrop: e.target.checked }))}
+                      onChange={e => editFeishu({ notifyOnPriceDrop: e.target.checked })}
                     />
                   </label>
                   <label className="apple-check-row">
                     <div>
                       <strong>商品下架 / 无货提醒</strong>
-                      <p>当监控中的京东或淘宝商品出现断货、下架或停止销售时第一时间通知</p>
+                      <p>监控的规格从有货变为无货或下架时提醒。</p>
                     </div>
                     <input
                       type="checkbox"
+                      disabled={feishuLocked || feishuConfig.clearWebhook}
                       checked={feishuConfig.notifyOnDelist}
-                      onChange={e => setFeishuConfig(prev => ({ ...prev, notifyOnDelist: e.target.checked }))}
+                      onChange={e => editFeishu({ notifyOnDelist: e.target.checked })}
                     />
                   </label>
                   <label className="apple-check-row">
                     <div>
-                      <strong>平台登录态失效告警</strong>
-                      <p>当服务端保存的京东或淘宝 Cookie 过期需要重新扫码时发送提醒</p>
+                      <strong>京东登录失效提醒</strong>
+                      <p>确认京东登录已失效时，提醒你重新登录。</p>
                     </div>
                     <input
                       type="checkbox"
+                      disabled={feishuLocked || feishuConfig.clearWebhook}
                       checked={feishuConfig.notifyOnSessionExpire}
-                      onChange={e => setFeishuConfig(prev => ({ ...prev, notifyOnSessionExpire: e.target.checked }))}
+                      onChange={e => editFeishu({ notifyOnSessionExpire: e.target.checked })}
                     />
                   </label>
                 </div>
 
                 <div className="button-group">
-                  <button type="submit" className="apple-btn-primary sm" disabled={feishuBusy}>
-                    保存飞书设置
+                  <button type="submit" className="apple-btn-primary sm" disabled={feishuLocked || !feishuDirty}>
+                    {feishuAction === 'save' ? '保存中…' : feishuConfig.clearWebhook ? '确认移除机器人' : '保存飞书设置'}
                   </button>
                   <button
                     type="button"
                     className="apple-btn-secondary sm"
-                    disabled={feishuBusy || !feishuConfig.webhookUrl}
+                    disabled={feishuLocked || feishuDirty || !savedFeishu.hasWebhook}
                     onClick={testFeishuPush}
                   >
-                    发送测试卡片
+                    {feishuAction === 'test' ? '发送中…' : '发送测试卡片'}
+                  </button>
+                  <button type="button" className="apple-btn-secondary sm" disabled={feishuBusy}
+                    onClick={() => void loadFeishu()}>
+                    {feishuAction === 'read' ? '读取中…' : feishuDirty ? '放弃草稿并重新读取' : '重新读取'}
                   </button>
                 </div>
 
-                {(feishuMessage || feishuConfig.lastPushMessage) && (
-                  <div className="apple-callout" role="status">
-                    {feishuMessage ||
-                      `最近推送 (${
-                        feishuConfig.lastPushAt ? new Date(feishuConfig.lastPushAt).toLocaleString('zh-CN') : ''
-                      })：${feishuConfig.lastPushMessage}`}
+                {(feishuMessage || feishuDirty) && (
+                  <div className="apple-callout" role={feishuStale ? 'alert' : 'status'}>
+                    {feishuMessage || (feishuConfig.clearWebhook
+                      ? '移除后将关闭自动推送。重新启用需要再次填写地址和密钥。'
+                      : '更改尚未保存。保存或放弃草稿后可发送测试卡片。')}
                   </div>
                 )}
               </form>
+              )}
             </section>
           </main>
         )}
