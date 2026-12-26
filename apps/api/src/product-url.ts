@@ -113,6 +113,11 @@ function trimShareSuffix(link: string): string {
   return link.slice(0, start) + suffix;
 }
 
+export function extractProductLink(text: string): string | undefined {
+  const match = text.match(/https?:\/\/[^\s"'<>)\]]+/i);
+  return match ? trimShareSuffix(match[0]) : undefined;
+}
+
 function isShareHost(host: string): boolean {
   return ['3.cn', 'tb.cn', 'm.tb.cn', 'e.tb.cn'].includes(host) ||
     ['.jd.com', '.taobao.com', '.tmall.com', '.tmall.hk'].some(suffix => host.endsWith(suffix));
@@ -128,8 +133,7 @@ export async function resolveAndParseProductUrl(rawInput?: string): Promise<Prod
   const bracketTitleMatch = trimmed.match(/「([^」]{2,120})」/);
   const hintTitle = cleanExtractedTitle(mdMatch?.[1] || bracketTitleMatch?.[1]);
 
-  const rawUrlMatch = mdMatch?.[2] || trimmed.match(/https?:\/\/[^\s"'<>)\]]+/i)?.[0];
-  const candidate = rawUrlMatch ? trimShareSuffix(rawUrlMatch) : trimmed;
+  const candidate = mdMatch ? trimShareSuffix(mdMatch[2]) : extractProductLink(trimmed) ?? trimmed;
 
   try {
     return parseProductUrl(candidate, hintTitle);

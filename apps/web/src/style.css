@@ -1657,6 +1657,63 @@ body {
   gap: 8px;
 }
 
+.watch-dialog {
+  width: min(500px, calc(100vw - 32px));
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.watch-dialog[open] {
+  display: grid;
+  gap: 14px;
+}
+
+.watch-dialog p,
+.watch-dialog .apple-check-row strong + span {
+  display: block;
+  margin: 0;
+  color: var(--apple-secondary);
+  font-size: 12.5px;
+}
+
+.watch-dialog [role="alert"] {
+  color: var(--apple-red);
+}
+
+.watch-dialog textarea,
+.watch-dialog select {
+  width: 100%;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--apple-divider-strong);
+  border-radius: 10px;
+  background: var(--apple-canvas);
+  color: var(--apple-ink);
+  font: inherit;
+  resize: vertical;
+}
+
+.import-rows {
+  max-height: min(35vh, 320px);
+  overflow: auto;
+  border-block: 1px solid var(--apple-divider);
+}
+
+.import-rows > div {
+  display: grid;
+  grid-template-columns: 56px 1fr;
+  gap: 8px;
+  padding: 6px 0;
+}
+
+.watch-dialog .product-verification-actions {
+  flex-wrap: wrap;
+}
+
+.watch-dialog .product-verification-actions .text-action {
+  margin-right: auto;
+}
+
 .remote-browser-box {
   margin-top: 12px;
   border-radius: 14px;

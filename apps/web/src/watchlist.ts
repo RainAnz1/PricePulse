@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 export type WatchlistFilter = 'all' | 'dropped' | 'unchanged' | 'low' | 'target' | 'paused' | 'failed';
-export type ProductAction = 'refresh' | 'remove' | 'target' | 'monitoring';
+export type ProductAction = 'refresh' | 'remove' | 'target' | 'monitoring' | 'preferences';
 
 interface PriceHistoryPoint {
   timestamp: string;
@@ -11,6 +11,7 @@ interface PriceHistoryPoint {
   finalPrice: number | null;
   inStock: boolean;
   stockText?: string;
+  intervalHours?: number;
   note?: string;
 }
 
@@ -44,6 +45,8 @@ export interface MonitoredProduct {
   previousFinalPrice: number | null;
   targetPrice?: number;
   targetRetryVersion?: string;
+  intervalHours?: number;
+  onlyNewLow?: boolean;
   pausedAt?: string;
   awaitingRefresh?: boolean;
   lastCollectionError?: string;

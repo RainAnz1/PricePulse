@@ -29,6 +29,7 @@ import { parseProductUrl, ProductIdentity, resolveAndParseProductUrl } from './p
 import type { RemotePointerInput } from './remote-browser-controls';
 import { getDataRoot, writeLocalJson } from './local-data';
 import { validateOrigin } from './request-origin';
+import { planWatchlistImport } from './watchlist-import';
 import { scrapeTaobaoProduct } from './taobao-product';
 import type { TaobaoCollectionOptions } from './taobao-product';
 import {
@@ -44,6 +45,7 @@ export interface PriceHistoryPoint {
   finalPrice: number | null;
   inStock: boolean;
   stockText?: string;
+  intervalHours?: number;
   note?: string;
 }
 
@@ -63,6 +65,9 @@ export interface MonitoredProduct extends CollectedProduct {
   targetPrice?: number;
   targetReached?: boolean;
   targetRetryVersion?: string;
+  intervalHours?: number;
+  onlyNewLow?: boolean;
+  firstCheckAt?: string;
   pausedAt?: string;
   awaitingRefresh?: boolean;
   historySource: 'fetched_or_realtime' | 'realtime' | 'observed';
@@ -75,13 +80,21 @@ export interface MonitoredProduct extends CollectedProduct {
 
 let monitorInterval: NodeJS.Timeout | null = null;
 let idleSchedule: { revision: string; dueAt: number } | undefined;
-const automaticCollectionInterval = 60 * 60 * 1000;
+const hour = 60 * 60 * 1000;
+const allowedIntervals = [1, 3, 6, 12, 24];
 const monitorTick = 60 * 1000;
 const firstJdRetryDelay = 15 * 60 * 1000;
 const priceHistoryLimit = 32 * 24;
 
+function firstCheckTime(product: MonitoredProduct) {
+  if (product.priceHistory.length) return 0;
+  if (product.firstCheckAt) return Date.parse(product.firstCheckAt) || 0;
+  // 空历史的旧京东记录均来自首次添加时的访问限制。
+  return product.platform === 'jd' ? Date.parse(product.createdAt) + firstJdRetryDelay : 0;
+}
+
 function waitingForJdPriceMessage(product: MonitoredProduct) {
-  const minutes = Math.ceil((Date.parse(product.createdAt) + firstJdRetryDelay - Date.now()) / 60000);
+  const minutes = Math.ceil((firstCheckTime(product) - Date.now()) / 60000);
   const delay = minutes > 0 ? `，约 ${minutes} 分钟后可重试` : '';
   return `京东暂时限制访问，链接已保存，等待巡检采集价格${delay}。`;
 }
@@ -330,22 +343,20 @@ export async function scrapeAndUpsertProduct(
     return { product: original, isNew: false, priceDropped: false, feishuPushed: false };
   }
   if (original) originalCreatedAt.set(identity, original.createdAt);
-  if (identity.platform === 'jd' && original?.priceHistory.length === 0 &&
-      Date.now() - Date.parse(original.createdAt) < firstJdRetryDelay) {
+  if (identity.platform === 'jd' && original && firstCheckTime(original) > Date.now()) {
     return { product: original, isNew: false, priceDropped: false, feishuPushed: false };
   }
 
   try {
     return await enqueueProductScrape(identity, key, { access, waitForSlot, automatic });
   } catch (error) {
-    const response = error instanceof BadRequestException ? error.getResponse() : null;
-    if (saveOnJdRateLimit && identity.platform === 'jd' && response && typeof response === 'object' &&
-        'code' in response && response.code === 'JD_RATE_LIMITED') {
+    if (saveOnJdRateLimit && identity.platform === 'jd' && collectionErrorCode(error) === 'JD_RATE_LIMITED') {
       const products = loadMonitoredProducts();
       const existing = products.find(product => product.key === key);
       checkCollectionTarget(identity, existing);
       if (!existing) {
-        const product = savePendingJdProduct(identity, key, products);
+        const product = pendingProduct(identity, key, firstJdRetryDelay);
+        saveMonitoredProducts([product, ...products], key);
         return { product, isNew: true, priceDropped: false, feishuPushed: false };
       }
       if (existing.priceHistory.length === 0) {
@@ -356,19 +367,21 @@ export async function scrapeAndUpsertProduct(
   }
 }
 
-function savePendingJdProduct(identity: ProductIdentity, key: string, products: MonitoredProduct[]): MonitoredProduct {
-  const now = new Date().toISOString();
-  const product: MonitoredProduct = {
+function pendingProduct(identity: ProductIdentity, key: string, delay = 0): MonitoredProduct {
+  const created = Date.now();
+  const now = new Date(created).toISOString();
+  const platformName = identity.platform === 'jd' ? '京东' : identity.isTmall ? '天猫' : '淘宝';
+  return {
     key,
-    platform: 'jd',
-    platformLabel: '京东',
+    platform: identity.platform,
+    platformLabel: identity.platform === 'jd' ? '京东' : '淘宝 / 天猫',
     id: identity.id,
     skuId: identity.skuId,
     canonicalUrl: identity.canonicalUrl,
-    title: identity.hintTitle && !isJdVerificationTitle(identity.hintTitle) ? identity.hintTitle : `京东商品 #${identity.id}`,
+    title: identity.hintTitle && !isJdVerificationTitle(identity.hintTitle) ? identity.hintTitle : `${platformName}商品 #${identity.id}`,
     imageUrl: '',
     shopName: '店铺待采集',
-    brandName: '京东商品',
+    brandName: `${platformName}商品`,
     spec: '规格待采集',
     category: '',
     inStock: false,
@@ -390,11 +403,10 @@ function savePendingJdProduct(identity: ProductIdentity, key: string, products: 
     lastDropAmount: 0,
     historySource: 'observed',
     priceHistory: [],
+    firstCheckAt: new Date(created + delay).toISOString(),
     createdAt: now,
     updatedAt: now,
   };
-  saveMonitoredProducts([product, ...products], key);
-  return product;
 }
 
 function enqueueProductScrape(
@@ -457,10 +469,13 @@ function startProductScrape(
   return response;
 }
 
-function automaticCollectionError(error: unknown): string {
+function collectionErrorCode(error: unknown) {
   const response = error instanceof BadRequestException ? error.getResponse() : null;
-  const code = response && typeof response === 'object' && 'code' in response ? response.code : null;
-  switch (code) {
+  return response && typeof response === 'object' && 'code' in response ? response.code : null;
+}
+
+function automaticCollectionError(error: unknown): string {
+  switch (collectionErrorCode(error)) {
     case 'JD_RATE_LIMITED': return '京东暂时限制了访问频率';
     case 'JD_PRICE_ACCESS_DENIED': return '京东暂未允许读取价格';
     case 'JD_VERIFICATION_REQUIRED': return '京东商品页需要安全验证';
@@ -486,12 +501,18 @@ async function scrapeAndSaveProduct(
       : await scrapeTaobaoProduct(identity, signal, options);
     signal.throwIfAborted();
   } catch (error) {
-    if (options.automatic) {
+    const limited = identity.platform === 'jd' && collectionErrorCode(error) === 'JD_RATE_LIMITED';
+    if (options.automatic || (limited && originalCreatedAt.has(identity))) {
       const products = loadMonitoredProducts();
       const target = requireProduct(products, key);
       checkCollectionTarget(identity, target);
-      target.lastCollectionError = signal.aborted ? '采集超时，将在下次巡检时重试' : automaticCollectionError(error);
-      saveMonitoredProducts(products, key);
+      // An imported JD item may be refreshed immediately until JD actually limits the first check.
+      const firstLimit = limited && target.firstCheckAt === target.createdAt && !target.priceHistory.length;
+      if (firstLimit) target.firstCheckAt = new Date(Date.now() + firstJdRetryDelay).toISOString();
+      if (options.automatic) {
+        target.lastCollectionError = signal.aborted ? '采集超时，将在下次巡检时重试' : automaticCollectionError(error);
+      }
+      if (options.automatic || firstLimit) saveMonitoredProducts(products, key);
     }
     throw error;
   }
@@ -514,6 +535,7 @@ async function scrapeAndSaveProduct(
     finalPrice: scraped.finalPrice,
     inStock: scraped.inStock,
     stockText: scraped.stockText,
+    ...(existing?.intervalHours && existing.intervalHours > 1 ? { intervalHours: existing.intervalHours } : {}),
     note: options.automatic ? '自动巡检采集' : existing?.priceHistory.length ? '手动刷新采集' : '首次添加采集',
   };
 
@@ -535,7 +557,8 @@ async function scrapeAndSaveProduct(
   // Only a fresh, in-stock quote from a scheduled check can consume a retry.
   const pendingRetry = targetReached ? existing?.targetRetryVersion : undefined;
   const retryVersion = options.automatic && finalPrice !== null ? pendingRetry : undefined;
-  const shouldAlert = targetPrice == null ? priceDropped : targetReached && (!existing?.targetReached || retryVersion !== undefined);
+  const notifyDrop = priceDropped && (!existing?.onlyNewLow || (previousLow !== null && isNewLow));
+  const shouldAlert = targetPrice == null ? notifyDrop : targetReached && (!existing?.targetReached || retryVersion !== undefined);
 
   const updatedProduct: MonitoredProduct = {
     key,
@@ -568,6 +591,8 @@ async function scrapeAndSaveProduct(
     initialPrice: existing?.initialPrice ?? (scraped.inStock ? finalPrice : null),
     previousFinalPrice,
     lastDropAmount,
+    ...(existing?.intervalHours ? { intervalHours: existing.intervalHours } : {}),
+    ...(existing?.onlyNewLow !== undefined ? { onlyNewLow: existing.onlyNewLow } : {}),
     ...(targetPrice != null ? { targetPrice, targetReached } : {}),
     ...(pendingRetry !== undefined && retryVersion === undefined ? { targetRetryVersion: pendingRetry } : {}),
     historySource: 'observed',
@@ -671,8 +696,9 @@ async function collectNextDueProduct() {
     if (product.pausedAt || counts.get(product.key) !== 1) continue;
     const lastAttempt = Date.parse(product.lastAutomaticCollectionAt ?? '') || 0;
     const lastUpdate = Date.parse(product.updatedAt) || Date.parse(product.createdAt) || 0;
-    const firstPendingCheck = product.platform === 'jd' && product.priceHistory.length === 0 && !lastAttempt;
-    const dueAt = Math.max(lastAttempt, lastUpdate) + (firstPendingCheck ? firstJdRetryDelay : automaticCollectionInterval);
+    const first = firstCheckTime(product);
+    const interval = product.intervalHours && allowedIntervals.includes(product.intervalHours) ? product.intervalHours : 1;
+    const dueAt = first > lastAttempt ? first : Math.max(lastAttempt, lastUpdate) + interval * hour;
     if (dueAt < earliest) {
       earliest = dueAt;
       next = product;
@@ -747,6 +773,23 @@ export class ProductsController implements OnModuleInit, OnModuleDestroy {
   async add(@Body() body: { url?: string }, @Req() req: Request) {
     if (typeof body?.url !== 'string') throw new BadRequestException('请粘贴商品链接或分享文案');
     return this.parse(body.url, req);
+  }
+
+  @Post('import')
+  @Header('Cache-Control', 'no-store')
+  importLinks(@Body() body: { text?: string; confirm?: boolean }, @Req() req: Request) {
+    validateOrigin(req);
+    if (body?.confirm !== undefined && typeof body.confirm !== 'boolean') {
+      throw new BadRequestException('请确认导入操作');
+    }
+    const products = loadMonitoredProducts();
+    const rows = planWatchlistImport(body?.text, new Set(products.map(item => item.key)));
+    if (body.confirm !== true) return { rows, added: 0 };
+
+    // Recheck the current list on confirmation. No page opens or price requests during import.
+    const added = rows.flatMap(row => row.status === 'ready' ? [pendingProduct(row.identity, row.key)] : []);
+    if (added.length) saveMonitoredProducts([...added, ...products]);
+    return { rows, added: added.length };
   }
 
   private async collect(input?: string, req?: Request, saveOnJdRateLimit = false) {
@@ -854,6 +897,34 @@ export class ProductsController implements OnModuleInit, OnModuleDestroy {
       // Preserve the last observation and the original automatic collection interval.
       saveMonitoredProducts(products, product.key);
     }
+    return { product };
+  }
+
+  @Post(':id/preferences')
+  setPreferences(
+    @Param('id') id: string,
+    @Body() body: {
+      intervalHours: number; onlyNewLow: boolean; expectedCreatedAt?: string;
+      expectedIntervalHours?: number; expectedOnlyNewLow?: boolean;
+    },
+    @Req() req: Request,
+  ) {
+    validateOrigin(req);
+    if (!allowedIntervals.includes(body?.intervalHours) || typeof body?.onlyNewLow !== 'boolean') {
+      throw new BadRequestException('请选择有效的巡检间隔与提醒方式');
+    }
+    const products = loadMonitoredProducts();
+    const product = requireProduct(products, id, body.expectedCreatedAt);
+    const hours = product.intervalHours ?? 1;
+    const onlyNewLow = product.onlyNewLow ?? false;
+    if (body.intervalHours === hours && body.onlyNewLow === onlyNewLow) return { product };
+    if ((body.expectedIntervalHours !== undefined && body.expectedIntervalHours !== hours) ||
+        (body.expectedOnlyNewLow !== undefined && body.expectedOnlyNewLow !== onlyNewLow)) {
+      throw new ConflictException('巡检设置已在其他页面修改，请核对最新设置后再保存');
+    }
+    product.intervalHours = body.intervalHours;
+    product.onlyNewLow = body.onlyNewLow;
+    saveMonitoredProducts(products, product.key);
     return { product };
   }
 

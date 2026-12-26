@@ -4,6 +4,9 @@ import { currentOffer, formatPrice, formatSampleTime, isAtHistoricLow, matchesFi
 import { WatchlistRow } from './WatchlistRow';
 import type { MonitoredProduct, ProductAction, WatchlistFilter } from './watchlist';
 import { PriceTarget } from './PriceTarget';
+import { MonitoringSettings, WatchlistTransfer } from './WatchlistTools';
+import type { MonitoringPreferences } from './WatchlistTools';
+import { exportPriceHistory } from './exports';
 import { usePlatformAccount } from './accounts';
 import { AccountPanel } from './AccountPanel';
 import { browserInteractionId, verificationHeaders, verificationBase, RemoteBrowserViewport } from './RemoteBrowserViewport';
@@ -97,6 +100,7 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
 
   // 历史记录默认只显示 3 条，可按需展开
   const [showAllHistory, setShowAllHistory] = useState(false);
+  const [exportError, setExportError] = useState('');
 
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -151,6 +155,7 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
 
   useEffect(() => {
     setShowAllHistory(false);
+    setExportError('');
   }, [product.key, startDate, endDate]);
 
   // 当前滚轮缩放后的可见走势采样点
@@ -247,7 +252,8 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
 
     const pageCoords = visiblePoints.map((point, i) => ({
       x: getX(i), y: getY(point.pagePrice), point,
-      gapBefore: i > 0 && Date.parse(point.timestamp) - Date.parse(visiblePoints[i - 1].timestamp) > 3 * 60 * 60 * 1000,
+      gapBefore: i > 0 && Date.parse(point.timestamp) - Date.parse(visiblePoints[i - 1].timestamp) >
+        Math.max(3, (point.intervalHours ?? 1) * 1.5) * 60 * 60 * 1000,
     }));
     const hasGap = pageCoords.some(c => c.gapBefore);
     const finalCoords = pageCoords.map(({ x, point }) =>
@@ -523,7 +529,7 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
           <span className="block-sub">
             {isZoomed ? `显示 ${visiblePoints.length} / ${filteredPoints.length} 条` : `共 ${filteredPoints.length} 条记录`}
             {visiblePoints.length > 1 && ' · 按采集顺序等距排列'}
-            {hasGap && ' · 间隔超过 3 小时处断线'}
+            {hasGap && ' · 采集间断处断线'}
           </span>
         </div>}
 
@@ -686,17 +692,20 @@ function ApplePriceDetail({ product }: { product: MonitoredProduct }) {
             <span className="block-title">历史价格记录</span>
             <span className="block-sub-inline">所选日期内共 {filteredPoints.length} 条</span>
           </div>
-          {filteredPoints.length > 3 && (
-            <button
-              type="button"
-              className="table-toggle-btn"
-              aria-expanded={showAllHistory}
-              onClick={() => setShowAllHistory(prev => !prev)}
-            >
-              {showAllHistory ? '只看最近 3 条' : '展开全部'}
-            </button>
-          )}
+          <div className="button-group">
+            <button type="button" className="table-toggle-btn" title="导出所选日期内的全部价格记录" onClick={() => {
+              try { setExportError(''); exportPriceHistory(product, filteredPoints); }
+              catch (err) { setExportError(err instanceof Error ? err.message : '历史导出失败'); }
+            }}>导出 CSV</button>
+            {filteredPoints.length > 3 && (
+              <button type="button" className="table-toggle-btn" aria-expanded={showAllHistory}
+                onClick={() => setShowAllHistory(prev => !prev)}>
+                {showAllHistory ? '只看最近 3 条' : '展开全部'}
+              </button>
+            )}
+          </div>
         </div>
+        {exportError && <p className="status-text red" role="alert">{exportError}</p>}
         <div className="apple-table-wrap" key={`${product.key}-${startDate}-${endDate}`}
           tabIndex={0} role="region" aria-label="历史价格记录，可用方向键滚动">
           <table className="apple-table" aria-label="历史价格记录">
@@ -842,6 +851,7 @@ function searchWatchlist(products: MonitoredProduct[], input: string) {
 function App() {
   const [activePage, setActivePage] = useState<NavPage>('home');
   const [url, setUrl] = useState('');
+  const [importText, setImportText] = useState<string | null>(null);
   const [result, setResult] = useState('');
   const [productVerification, setProductVerification] = useState<{ token: string; clearInput: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -944,8 +954,10 @@ function App() {
     }
   }
 
-  async function saveProductSetting(item: MonitoredProduct, change: { targetPrice: number | null } | { paused: boolean }) {
-    const kind = 'paused' in change ? 'monitoring' : 'target';
+  async function saveProductSetting(
+    item: MonitoredProduct, change: { targetPrice: number | null } | { paused: boolean } | MonitoringPreferences,
+  ) {
+    const kind = 'paused' in change ? 'monitoring' : 'targetPrice' in change ? 'target' : 'preferences';
     setProductAction({ key: item.key, kind });
     try {
       const res = await fetch(`/api/products/${encodeURIComponent(item.key)}/${kind}`, {
@@ -965,6 +977,7 @@ function App() {
         throw new Error(message);
       }
       applyUpdate(data.product);
+      if (kind === 'preferences') setResult('已保存该规格的巡检设置。');
     } catch (err) {
       void forceSync();
       if (err instanceof TypeError || (err instanceof Error && err.name === 'TimeoutError')) {
@@ -1178,6 +1191,19 @@ function App() {
 
   return (
     <div className="macos-window">
+      {importText !== null && <WatchlistTransfer initialText={importText} products={filteredWatchlist}
+        onClose={() => setImportText(null)}
+        onUncertain={() => void forceSync()}
+        onAdded={count => {
+          setImportText(null);
+          if (count > 0) {
+            setWatchFilter('all');
+            setWatchSearch('');
+          }
+          setResult(count > 0 ? `已添加 ${count} 件商品，首次采集将逐件进行。可单独刷新想优先查看的商品。`
+            : '本批商品已在关注列表中，没有重复添加。');
+          void forceSync();
+        }} />}
       {productVerification && (
         <TaobaoVerificationDialog
           key={productVerification.token}
@@ -1289,7 +1315,7 @@ function App() {
               {activePage === 'feishu' && '飞书 Webhook 推送设置'}
             </h1>
             <p>
-              {activePage === 'home' && '每小时错峰巡检，按同一规格的上次有效到手价计算涨跌。'}
+              {activePage === 'home' && '默认每小时错峰巡检，按同一规格的上次有效到手价计算涨跌。'}
               {activePage === 'sessions' && '登录凭据保存在部署设备上，服务端每 10 分钟尝试保活。'}
               {activePage === 'feishu' && '接收降价、目标价达标、商品无货和京东登录失效提醒'}
             </p>
@@ -1308,6 +1334,13 @@ function App() {
                   required
                   readOnly={busy}
                   value={url}
+                  onPaste={event => {
+                    const text = event.clipboardData.getData('text/plain');
+                    if (!changingProducts && (text.match(/https?:\/\//gi)?.length ?? 0) > 1 && /[\r\n]/.test(text)) {
+                      event.preventDefault();
+                      setImportText(text);
+                    }
+                  }}
                   onChange={event => setUrl(event.target.value)}
                   placeholder="粘贴京东、淘宝或天猫商品链接或分享文案"
                 />
@@ -1329,6 +1362,8 @@ function App() {
                   <h2>关注列表</h2>
                   <span className="surface-count">
                     {filteredWatchlist.length} / {products.length} 件
+                    <button type="button" className="text-action" disabled={changingProducts}
+                      title="批量添加商品或导出当前列表的链接" onClick={() => setImportText('')}>导入导出</button>
                     <button type="button" className="text-action" disabled={listLoading} onClick={() => void sync()}
                       title="只同步已保存的记录，不会重新采集商品">
                       {listLoading ? '同步中…' : '同步列表'}
@@ -1444,6 +1479,8 @@ function App() {
                         <span>{selectedProduct.priceHistory.length
                           ? `上次采集 ${new Date(selectedProduct.updatedAt).toLocaleString('zh-CN')}`
                           : selectedProduct.pausedAt ? '暂无采集记录' : '链接已保存，等待首次采集'}</span>
+                        <MonitoringSettings key={selectedProduct.key + selectedProduct.createdAt} product={selectedProduct}
+                          disabled={changingProducts} onSave={change => saveProductSetting(selectedProduct, change)} />
                         {!selectedProduct.pausedAt && (
                           <button type="button" className="text-action" disabled={changingProducts}
                             onClick={() => void toggleMonitoring(selectedProduct)}>暂停监控</button>
@@ -1603,7 +1640,7 @@ function App() {
                   <label className="apple-check-row">
                     <div>
                       <strong>降价与目标价提醒</strong>
-                      <p>有货且到手价低于上次有效报价时提醒。设置目标价后，只提醒首次达标或再次达标。飞书明确拒收时，下次巡检确认仍达标后补发一次。</p>
+                      <p>默认在有货到手价下降时提醒。商品的「巡检设置」可改为仅提醒新低。设置目标价后仅提醒达标，飞书明确拒收时会在巡检确认仍达标后补发一次。</p>
                     </div>
                     <input
                       type="checkbox"

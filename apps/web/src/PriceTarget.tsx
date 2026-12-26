@@ -56,7 +56,7 @@ export function PriceTarget({ product, enabled, retryPending, disabled, onSave, 
               <button type="button" className="text-action danger-text" disabled={disabled || changed} onClick={() => void save(null)}>清除目标价</button>
             )}
           </div>
-          <span id="target-help">有货且到手价达到或低于目标时提醒一次。保存时已达标的价格不会补发，清除目标后恢复普通降价提醒。</span>
+          <span id="target-help">有货且到手价达到或低于目标时提醒一次。保存时已达标的价格不会补发，清除目标后恢复{product.onlyNewLow ? '仅新低' : '普通降价'}提醒。</span>
           {changed ? (
             <span role="alert">
               {target == null ? '目标价已清除。' : `当前目标价已变为 ¥${formatPrice(target)}。`}
