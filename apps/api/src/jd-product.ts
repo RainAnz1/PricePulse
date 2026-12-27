@@ -1,8 +1,9 @@
 import { BadRequestException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { jdOfferLabelKind, jdVisiblePriceShape, readJdDisplayedPrice, readJdPriceImage, resolveJdPrice } from './jd-price';
+import { jdOfferLabelKind, jdVisiblePriceShape, readJdCouponPrice, readJdDisplayedPrice, readJdPriceImage, resolveJdPrice } from './jd-price';
 import {
   closeProductPageOnTimeout, evaluateCouponsAndSubsidy, normalizeImageUrl, parseCleanNumericPrice, productLogger,
+  readSubsidyDiscount,
 } from './product-collection';
 import type { CollectedProduct } from './product-collection';
 import type { ProductIdentity } from './product-url';
@@ -21,7 +22,7 @@ interface JdMobileItemInfo {
     cat1?: string;
     cat2?: string;
     cat3?: string;
-    skuStatus?: string;
+    skuStatus?: string | number;
   };
   priceFloor?: {
     price?: string;
@@ -44,7 +45,7 @@ interface JdMobileItemInfo {
     };
   };
   stock?: {
-    StockState?: number;
+    StockState?: number | string;
     D?: {
       shopName?: string;
       vender?: string;
@@ -117,32 +118,40 @@ async function scrapeJdPcRichDetail(
     signal.throwIfAborted();
     const page = await context.newPage();
     const detachTimeout = closeProductPageOnTimeout(page, signal);
-    let wareBusinessRaw = '';
+    const productUrl = new URL(`https://item.jd.com/${skuId}.html`);
+    const onProduct = () => {
+      const url = new URL(page.url());
+      return url.origin === productUrl.origin && url.pathname === productUrl.pathname;
+    };
+    const captured: { wareBusiness?: Record<string, unknown> } = {};
 
     try {
       signal.throwIfAborted();
       page.on('response', async res => {
-        const u = res.url();
-        if (u.includes('pc_detailpage_wareBusiness')) {
+        const u = new URL(res.url());
+        if (u.hostname.endsWith('.jd.com') && u.href.includes('pc_detailpage_wareBusiness')) {
           if (res.status() === 429) priceApiIssue = 'JD_RATE_LIMITED';
           else if (res.status() === 403 && !priceApiIssue) priceApiIssue = 'JD_PRICE_ACCESS_DENIED';
+          if (res.status() !== 200) return;
           try {
-            const text = await res.text();
-            if (text && text.trim().startsWith('{')) {
-              wareBusinessRaw = text;
-            }
+            const wb = JSON.parse(await res.text()) as Record<string, unknown>;
+            const price = wb.price as Record<string, unknown> | undefined;
+            const ids = [u.searchParams.get('skuId'), wb.skuId, wb.sku, price?.skuId, String(price?.id ?? '').replace(/^J_/, '')];
+            if (ids.some(id => id != null && /^\d+$/.test(String(id)) && String(id) !== skuId)) return;
+            captured.wareBusiness = wb;
           } catch {
             // ignore
           }
         }
       });
 
-      const response = await page.goto(`https://item.jd.com/${skuId}.html`, {
+      const response = await page.goto(productUrl.href, {
         waitUntil: 'domcontentloaded',
         timeout: 18000,
       });
       const responseIssue = jdProductResponseIssue(page.url(), response?.status());
       if (responseIssue) return responseIssue;
+      if (!onProduct() || (response && !response.ok())) return null;
 
       for (let i = 0; i < 14; i++) {
         const issue = jdProductPageIssue(page.url());
@@ -158,11 +167,12 @@ async function scrapeJdPcRichDetail(
             return /\d+(?:\.\d{1,2})?/.test(txt);
           }, skuId)
           .catch(() => false);
-        if (hasDomPrice && (wareBusinessRaw || i >= 5)) break;
+        if (hasDomPrice && (captured.wareBusiness || i >= 5)) break;
       }
 
       const pageIssue = jdProductPageIssue(page.url());
       if (pageIssue) return pageIssue;
+      if (!onProduct()) return null;
       const domExtracted = await page.evaluate((id: string) => {
         const clean = (s?: string | null) => (s || '').replace(/\s+/g, ' ').trim();
         const pricePanel = document.querySelector('.product-price-panel');
@@ -212,25 +222,25 @@ async function scrapeJdPcRichDetail(
         };
       }, skuId);
 
+      if (!onProduct()) return jdProductPageIssue(page.url());
       let jdSellingPrice = 0; // 京东日常售价 (price.p / .J-p-sku)
       let originPrice = 0; // 划线原价 / 日常标价 (price.op / #page_origin_price)
       let explicitFinalPrice = 0; // 页面明确显示的「到手价 / 预估到手价 / 国补领后价 / 券后价」
-      let couponPrice = 0;
       let subsidyDiscount = 0;
       let subsidyLabel: string | null = null;
       let hasExplicitSubsidyPrice = false;
       const coupons: string[] = [];
 
       // 1. 解析 pc_detailpage_wareBusiness JSON
-      if (wareBusinessRaw) {
+      const wb = captured.wareBusiness;
+      if (wb) {
         try {
-          const wb = JSON.parse(wareBusinessRaw) as Record<string, unknown>;
           const priceObj = (wb.price || {}) as Record<string, unknown>;
-          const pVal = parseCleanNumericPrice(priceObj.p as string);
-          const opVal = parseCleanNumericPrice(priceObj.op as string);
-          const mVal = parseCleanNumericPrice(priceObj.m as string);
-          const tkpVal = parseCleanNumericPrice(priceObj.tkp as string);
-          const upVal = parseCleanNumericPrice(priceObj.up as string);
+          const pVal = parseCleanNumericPrice(priceObj.p);
+          const opVal = parseCleanNumericPrice(priceObj.op);
+          const mVal = parseCleanNumericPrice(priceObj.m);
+          const tkpVal = parseCleanNumericPrice(priceObj.tkp);
+          const upVal = parseCleanNumericPrice(priceObj.up);
 
           if (pVal > 0) jdSellingPrice = pVal;
           if (opVal > 0) originPrice = opVal;
@@ -252,53 +262,32 @@ async function scrapeJdPcRichDetail(
             }
           }
 
-          const wbStr = wareBusinessRaw;
-          const subCutMatch =
-            wbStr.match(/国家补贴[^"}\d]{0,20}(?:领后减|立减)\s*[¥￥]?\s*(\d+(?:\.\d{1,2})?)/);
-          if (subCutMatch?.[1]) {
-            subsidyDiscount = Number(Number(subCutMatch[1]).toFixed(2));
-            subsidyLabel = `国家补贴 | 领后减 ¥${subsidyDiscount}`;
-          }
-
-          const govPriceMatch =
-            wbStr.match(/"(?:govPrice|subsidyPrice)"\s*:\s*"?(\d+(?:\.\d{1,2})?)"?/) ||
-            wbStr.match(/[¥￥]?\s*(\d+(?:\.\d{1,2})?)\s*(?:国补领后价|政府补贴价|补贴领后价)/);
-          if (govPriceMatch?.[1]) {
-            const gp = parseCleanNumericPrice(govPriceMatch[1]);
-            if (gp > 0) {
-              explicitFinalPrice = gp;
-              hasExplicitSubsidyPrice = true;
+          // 只看本商品的价格字段，不在推荐商品和其他规格的 JSON 中搜索金额。
+          const firstPrice = (...keys: string[]) => {
+            for (const key of keys) {
+              const value = parseCleanNumericPrice(priceObj[key]) || parseCleanNumericPrice(wb[key]);
+              if (value) return value;
             }
-          }
-
-          const handPriceMatch =
-            wbStr.match(/"(?:finalPrice|handPrice|toHandPrice)"\s*:\s*"?(\d+(?:\.\d{1,2})?)"?/) ||
-            wbStr.match(/[¥￥]?\s*(\d+(?:\.\d{1,2})?)\s*(?:到手价|预估到手价|券后价)/) ||
-            wbStr.match(/(?:到手价|预估到手价|券后价)\s*[¥￥]?\s*(\d+(?:\.\d{1,2})?)/);
-          if (!explicitFinalPrice && handPriceMatch?.[1]) {
-            const hp = parseCleanNumericPrice(handPriceMatch[1]);
-            if (hp > 0) explicitFinalPrice = hp;
-          }
+            return 0;
+          };
+          const subsidyPrice = firstPrice('govPrice', 'subsidyPrice');
+          hasExplicitSubsidyPrice = subsidyPrice > 0;
+          explicitFinalPrice = subsidyPrice || explicitFinalPrice || firstPrice('finalPrice', 'handPrice', 'toHandPrice');
         } catch {
           // ignore JSON parse failure
         }
       }
 
       const text = domExtracted.priceAreaText;
-      const displayed = readJdDisplayedPrice(`${domExtracted.labeledMainPrice ?? ''}\n${text}`);
+      const offerText = `${domExtracted.labeledMainPrice ?? ''}\n${text}\n${domExtracted.handPriceElText}`;
+      const displayed = readJdDisplayedPrice(offerText);
       const displayedPrice = displayed.price || parseCleanNumericPrice(domExtracted.handPriceElText);
       if (displayedPrice > 0) {
         hasExplicitSubsidyPrice = displayed.subsidy;
-        if (!displayed.subsidy) {
-          subsidyDiscount = 0;
-          subsidyLabel = null;
-        }
       }
       if (hasExplicitSubsidyPrice) {
-        const discount = `${text}\n${domExtracted.quanAreaText}`
-          .match(/国家补贴\s*[|｜]?\s*(?:领后减|立减)\s*[¥￥]?\s*(\d+(?:\.\d{1,2})?)/);
-        if (discount?.[1]) {
-          subsidyDiscount = parseCleanNumericPrice(discount[1]);
+        subsidyDiscount = readSubsidyDiscount(`${text}\n${domExtracted.quanAreaText}`);
+        if (subsidyDiscount > 0) {
           subsidyLabel = `国家补贴 | 领后减 ¥${subsidyDiscount}`;
         }
       }
@@ -317,15 +306,12 @@ async function scrapeJdPcRichDetail(
       });
 
       const finalPrice = displayedPrice || explicitFinalPrice;
-      if (finalPrice > 0 && pagePrice > finalPrice + 0.05 && !hasExplicitSubsidyPrice) {
-        couponPrice = finalPrice;
-      }
 
       if (pagePrice > 0 || finalPrice > 0) {
         return {
           pagePrice: pagePrice || finalPrice,
           finalPrice: finalPrice || null,
-          couponPrice,
+          couponPrice: readJdCouponPrice(offerText),
           subsidyDiscount,
           subsidyLabel,
           hasExplicitSubsidyPrice,
@@ -461,7 +447,7 @@ async function scrapeJdMobileQuote(
       return {
         pagePrice,
         finalPrice,
-        couponPrice: 0,
+        couponPrice: kind === 'coupon' ? finalPrice ?? 0 : 0,
         subsidyDiscount: 0,
         subsidyLabel: hasExplicitSubsidyPrice ? offer?.label ?? null : null,
         hasExplicitSubsidyPrice,
@@ -496,12 +482,13 @@ export async function scrapeJdProduct(identity: ProductIdentity, signal: AbortSi
     headers: {
       'User-Agent': MOBILE_UA,
       Referer: 'https://m.jd.com/',
-      ...(session?.cookieHeader ? { Cookie: session.cookieHeader } : {}),
+      ...(session?.cookieHeader && !session.authExpiredAt ? { Cookie: session.cookieHeader } : {}),
     },
   }).catch(() => null);
 
   let mobileIssue = jdProductResponseIssue(res?.url ?? '', res?.status);
-  const html = res?.ok && !mobileIssue ? await res.text().catch(() => '') : '';
+  const sameProduct = !res?.url || res.url.split(/[?#]/, 1)[0] === mobileUrl;
+  const html = res?.ok && sameProduct && !mobileIssue ? await res.text().catch(() => '') : '';
   let itemInfo: JdMobileItemInfo = {};
   let brandName = '京东商品';
 
@@ -559,19 +546,19 @@ export async function scrapeJdProduct(identity: ProductIdentity, signal: AbortSi
     itemInfo.shareInfo?.title, quote?.title, identity.hintTitle, htmlTitle,
   ].find(name => name?.trim() && !isJdVerificationTitle(name)) || `京东商品 #${skuId}`;
   const imageUrl = normalizeImageUrl(product?.imageurl || itemInfo.product?.imageurl || '');
-  const shopName = mobileItem?.stock?.D?.shopName || mobileItem?.stock?.D?.vender ||
-    itemInfo.stock?.D?.shopName || itemInfo.stock?.D?.vender || quote?.shopName || '京东自营 / 官方旗舰店';
+  const shopName = mobileItem?.stock?.D?.shopName || itemInfo.stock?.D?.shopName || quote?.shopName ||
+    mobileItem?.stock?.D?.vender || itemInfo.stock?.D?.vender || '';
   const specParts = [product?.color, product?.size, product?.spec].filter(Boolean);
   const spec = specParts.join(' · ') || quote?.spec || '默认规格';
-  const cat1 = product?.cat1 || '';
-  const cat2 = product?.cat2 || '';
   const category = product?.category || '';
-  const stockState = mobileItem?.stock?.StockState ?? itemInfo.stock?.StockState ?? 33;
-  const inStock = product?.skuStatus !== '0' && [33, 36, 39, 40].includes(stockState);
+  const state = mobileItem?.stock?.StockState ?? itemInfo.stock?.StockState;
+  const stockState = Number(state ?? 33);
+  const delisted = product?.skuStatus === '0' || product?.skuStatus === 0;
+  const inStock = !delisted && [33, 36, 39, 40].includes(stockState);
   const stockText =
-    stockState === 33 ? '现货' :
-    stockState === 39 || stockState === 40 ? '有货' :
-    stockState === 36 ? '预定' : '无货 / 下架';
+    !inStock ? '无货 / 下架' :
+    state == null ? '在售' : stockState === 33 ? '现货' :
+    stockState === 36 ? '预定' : '有货';
 
   const pagePrice = quote?.pagePrice || mobilePrice;
   if (!pagePrice || pagePrice <= 0) {
@@ -595,9 +582,6 @@ export async function scrapeJdProduct(identity: ProductIdentity, signal: AbortSi
     .join(' ');
   const combinedText = `${quote?.htmlText || ''}\n${bannerText}`;
   const promo = evaluateCouponsAndSubsidy({
-    title,
-    cat1,
-    cat2,
     pagePrice,
     htmlText: combinedText,
     observedFinalPrice: quote?.finalPrice ?? undefined,
@@ -606,7 +590,6 @@ export async function scrapeJdProduct(identity: ProductIdentity, signal: AbortSi
     observedSubsidyLabel: quote?.subsidyLabel,
     observedCoupons: quote?.coupons.length ? quote.coupons : mobileQuote?.coupons,
     hasExplicitSubsidyPrice: quote?.hasExplicitSubsidyPrice,
-    useObservedPriceOnly: true,
   });
 
   return {

@@ -53,13 +53,14 @@ body {
 .macos-window {
   min-height: 100vh;
   display: grid;
-  grid-template-columns: 248px 1fr;
+  grid-template-columns: 224px minmax(0, 1fr);
 }
 
 .macos-sidebar {
   position: sticky;
   top: 0;
   height: 100vh;
+  overflow-y: auto;
   padding: 20px 14px;
   background: var(--apple-nav);
   backdrop-filter: saturate(180%) blur(20px);
@@ -264,12 +265,21 @@ body {
 }
 
 .apple-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   margin-top: 10px;
   padding: 8px 12px;
   border-radius: 8px;
   background: var(--apple-blue-tint);
   color: var(--apple-ink);
   font-size: 12.5px;
+}
+
+.apple-notice button {
+  flex: none;
+  padding: 6px;
 }
 
 /* Apple 胶囊按钮体系 */
@@ -298,7 +308,7 @@ body {
 
 .apple-btn-primary:disabled {
   opacity: 0.5;
-  cursor: wait;
+  cursor: not-allowed;
 }
 
 .apple-btn-secondary {
@@ -367,9 +377,13 @@ body {
 /* Apple Stocks 主从双栏面板（全宽自适应铺满右侧工作区，无右侧留白） */
 .apple-main-split {
   display: grid;
-  grid-template-columns: minmax(340px, 28%) minmax(0, 1fr);
+  grid-template-columns: clamp(340px, 29%, 480px) minmax(0, 1fr);
   gap: 18px;
   align-items: start;
+}
+
+.apple-main-split.empty-list {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .apple-surface {
@@ -404,6 +418,42 @@ body {
   font-size: 12px;
   color: var(--apple-secondary);
   font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.text-action {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--apple-blue);
+  font: inherit;
+  cursor: pointer;
+}
+
+.text-action.danger-text,
+.sync-error,
+.collection-error {
+  color: var(--apple-red);
+}
+
+.text-action:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.text-action:disabled,
+.item-actions button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.sync-error,
+.collection-error {
+  margin: 0;
+  padding: 12px 16px;
+  font-size: 13px;
+  background: oklch(0.97 0.015 26);
 }
 
 /* 左侧商品列表与搜索筛选栏 */
@@ -456,14 +506,15 @@ body {
 }
 
 .apple-segmented.full-width {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  display: flex;
+  flex-wrap: wrap;
   width: 100%;
 }
 
 .apple-segmented.full-width button {
-  padding: 5px 4px;
-  font-size: 11.5px;
+  flex: 1 0 auto;
+  padding: 6px 3px;
+  font-size: 12px;
   text-align: center;
   white-space: nowrap;
 }
@@ -476,10 +527,28 @@ body {
 }
 
 .apple-list-item {
-  padding: 14px 20px;
+  padding: 0 16px;
   border-bottom: 1px solid var(--apple-divider);
-  cursor: pointer;
   transition: background-color 150ms ease;
+}
+
+.item-select {
+  display: block;
+  width: 100%;
+  padding: 12px 0;
+  border: none;
+  text-align: left;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.item-select:focus-visible,
+.apple-table-wrap:focus-visible,
+.detail-surface:focus-visible {
+  outline: 2px solid var(--apple-blue);
+  outline-offset: -2px;
 }
 
 .apple-list-item:last-child {
@@ -496,14 +565,14 @@ body {
 
 .item-row-top {
   display: grid;
-  grid-template-columns: 50px 1fr auto;
-  gap: 12px;
+  grid-template-columns: 48px minmax(0, 1fr) auto;
+  gap: 10px;
   align-items: start;
 }
 
 .item-thumb {
-  width: 50px;
-  height: 50px;
+  width: 48px;
+  height: 48px;
   border-radius: 10px;
   object-fit: cover;
   background: var(--apple-canvas);
@@ -523,17 +592,14 @@ body {
 .item-tags {
   display: flex;
   align-items: center;
-  gap: 5px;
-  font-size: 11.5px;
-  margin-bottom: 2px;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  font-size: 12px;
+  margin-bottom: 8px;
 }
 
 .platform-text {
   font-weight: 600;
-  color: var(--apple-secondary);
-}
-
-.dot-sep {
   color: var(--apple-secondary);
 }
 
@@ -570,7 +636,7 @@ body {
   color: var(--apple-secondary);
 }
 
-.item-info h3 {
+.item-title {
   margin: 0;
   font-size: 13.5px;
   font-weight: 600;
@@ -583,6 +649,7 @@ body {
 }
 
 .item-sub {
+  display: block;
   margin: 3px 0 0;
   font-size: 12px;
   color: var(--apple-secondary);
@@ -617,8 +684,7 @@ body {
 }
 
 .item-row-bottom {
-  margin-top: 10px;
-  padding-top: 8px;
+  min-height: 38px;
   border-top: 1px solid var(--apple-divider);
   display: flex;
   align-items: center;
@@ -626,29 +692,22 @@ body {
   gap: 8px;
 }
 
-.item-coupons {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.coupon-tag {
-  font-size: 11px;
+.item-time {
+  font-size: 12px;
   color: var(--apple-secondary);
-  background: var(--apple-canvas);
-  padding: 2px 8px;
-  border-radius: 6px;
+  font-variant-numeric: tabular-nums;
 }
 
 .item-actions {
   display: flex;
+  flex-shrink: 0;
   gap: 12px;
 }
 
 .item-actions button {
   border: 0;
   background: transparent;
-  padding: 0;
+  padding: 8px 0;
   font: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -667,10 +726,13 @@ body {
 /* 右侧商品价格详情与走势 */
 .detail-surface {
   padding: 22px 24px;
+  container-type: inline-size;
+  scroll-margin-top: 12px;
 }
 
 .detail-top-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 20px;
@@ -678,16 +740,42 @@ body {
   border-bottom: 1px solid var(--apple-divider);
 }
 
-.detail-caption {
+.detail-heading {
+  flex: 1 1 340px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.detail-caption,
+.detail-meta {
   display: flex;
   align-items: center;
-  gap: 7px;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   font-size: 12px;
   color: var(--apple-secondary);
   margin-bottom: 6px;
 }
 
-.detail-heading h1 {
+.detail-meta {
+  margin: 8px 0 0;
+}
+
+.back-to-list {
+  color: var(--apple-blue);
+}
+
+@media (min-width: 1081px) {
+  .back-to-list:not(:focus) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+.detail-heading h2 {
   margin: 0;
   font-size: 20px;
   font-weight: 600;
@@ -700,6 +788,41 @@ body {
   display: flex;
   gap: 10px;
   flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.price-target,
+.target-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.price-target {
+  margin-top: 14px;
+  font-size: 13px;
+  color: var(--apple-secondary);
+}
+
+.price-target strong {
+  color: var(--apple-ink);
+}
+
+.price-target form {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.target-actions input {
+  width: 124px;
+  padding: 6px 10px;
+  border: 1px solid var(--apple-divider-strong);
+  border-radius: 8px;
+  color: var(--apple-ink);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
 }
 
 .detail-stack {
@@ -711,11 +834,18 @@ body {
 
 .apple-metrics-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
 }
 
+@container (max-width: 740px) {
+  .apple-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .apple-metric-tile {
+  overflow-wrap: anywhere;
   background: var(--apple-canvas);
   border-radius: 12px;
   padding: 14px 16px;
@@ -730,6 +860,8 @@ body {
 
 .tile-top {
   display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
   align-items: center;
   justify-content: space-between;
   font-size: 12px;
@@ -760,8 +892,9 @@ body {
   color: var(--apple-secondary);
 }
 
-/* 统一时间区间筛选栏 + Apple Stocks 股市级交互走势图 */
+/* 价格走势与记录共用的日期范围 */
 .unified-filter-bar {
+  container-type: inline-size;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -775,6 +908,7 @@ body {
 .filter-left,
 .filter-right {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
@@ -788,6 +922,7 @@ body {
 
 .date-range-picker {
   display: inline-flex;
+  min-width: 0;
   align-items: center;
   gap: 8px;
   font-size: 12px;
@@ -795,6 +930,7 @@ body {
 }
 
 .date-range-picker input[type='date'] {
+  min-width: 0;
   height: 30px;
   padding: 0 10px;
   border: 0;
@@ -811,6 +947,37 @@ body {
   box-shadow: 0 0 0 2px var(--apple-blue-tint);
 }
 
+.date-range-picker input[aria-invalid='true'] {
+  outline: 1px solid var(--apple-red);
+}
+
+@container (max-width: 390px) {
+  .unified-filter-bar .filter-right,
+  .unified-filter-bar .date-range-picker {
+    width: 100%;
+  }
+
+  .unified-filter-bar .date-range-picker {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .date-range-picker > span:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .date-range-picker input[type='date'] {
+    width: 100%;
+    padding: 0 4px;
+    height: 36px;
+  }
+
+  .unified-filter-bar .apple-segmented button {
+    padding: 8px 10px;
+  }
+}
+
 .range-to {
   color: var(--apple-secondary);
 }
@@ -820,6 +987,17 @@ body {
   border-radius: 14px;
   padding: 16px 20px;
   user-select: none;
+}
+
+.chart-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 22px 0;
+  font-size: 13px;
+  text-align: center;
+  color: var(--apple-secondary);
 }
 
 .stocks-hud-bar {
@@ -835,8 +1013,9 @@ body {
 
 .hud-primary {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 10px;
+  gap: 4px 10px;
 }
 
 .hud-tag {
@@ -868,7 +1047,7 @@ body {
 .hud-meta {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 4px 14px;
   flex-wrap: wrap;
   font-size: 12px;
   color: var(--apple-secondary);
@@ -880,9 +1059,14 @@ body {
   gap: 10px;
 }
 
-.zoom-tip {
+.zoom-tip,
+.touch-tip {
   font-size: 11.5px;
   color: var(--apple-secondary);
+}
+
+.touch-tip {
+  display: none;
 }
 
 .reset-zoom-btn,
@@ -932,7 +1116,8 @@ body {
 
 .apple-legend {
   display: flex;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 6px 16px;
   font-size: 12px;
   color: var(--apple-secondary);
 }
@@ -967,6 +1152,8 @@ body {
 }
 
 .apple-chart-svg {
+  display: block;
+  touch-action: pan-y pinch-zoom;
   width: 100%;
   height: auto;
   max-height: 250px;
@@ -1058,7 +1245,7 @@ body {
   top: 8px;
   transform: translateX(-50%);
   pointer-events: none;
-  min-width: 186px;
+  width: 196px;
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--apple-nav);
@@ -1103,7 +1290,8 @@ body {
 
 /* 历史价格表格 */
 .apple-table-wrap {
-  overflow-x: auto;
+  overflow: auto;
+  max-height: min(60vh, 540px);
   border-radius: 12px;
   background: var(--apple-canvas);
 }
@@ -1113,9 +1301,13 @@ body {
   border-collapse: collapse;
   font-size: 12.5px;
   text-align: left;
+  white-space: nowrap;
 }
 
 .apple-table th {
+  position: sticky;
+  top: 0;
+  background: var(--apple-canvas);
   padding: 10px 16px;
   font-size: 11.5px;
   font-weight: 600;
@@ -1137,23 +1329,46 @@ body {
   text-align: right;
 }
 
-.price-highlight {
+.apple-table td.price-highlight {
   font-weight: 600;
   color: var(--apple-blue);
+}
+
+@media (hover: none), (pointer: coarse) {
+  .zoom-tip,
+  .stocks-floating-tooltip {
+    display: none;
+  }
+
+  .touch-tip {
+    display: inline-flex;
+    align-items: center;
+    min-height: 36px;
+  }
+
+  .reset-zoom-btn,
+  .table-toggle-btn {
+    height: 36px;
+  }
+}
+
+@media (max-width: 640px) {
+  .unified-filter-bar,
+  .apple-chart-block {
+    padding: 12px;
+  }
+
+  .apple-table th,
+  .apple-table td {
+    padding: 10px 8px;
+  }
 }
 
 .secondary-text {
   color: var(--apple-secondary);
 }
 
-/* macOS 系统设置双栏 */
-.apple-settings-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 18px;
-  align-items: start;
-}
-
+/* 平台账号和飞书设置 */
 .settings-body {
   padding: 18px 20px;
   display: flex;
@@ -1169,16 +1384,11 @@ body {
   font-size: 12.5px;
 }
 
-.apple-account-group {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
 .account-cells {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
+  overflow-wrap: anywhere;
 }
 
 .account-cell {
@@ -1232,6 +1442,11 @@ body {
   font-weight: 600;
 }
 
+.apple-segmented button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
 .apple-auth-group {
   display: flex;
   flex-direction: column;
@@ -1258,21 +1473,6 @@ body {
   flex-shrink: 0;
 }
 
-.qr-mask-layer {
-  position: absolute;
-  inset: 0;
-  border-radius: 12px;
-  background: var(--apple-nav);
-  backdrop-filter: blur(8px);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  font-size: 12px;
-  font-weight: 600;
-}
-
 .qr-copy {
   display: flex;
   flex-direction: column;
@@ -1281,17 +1481,6 @@ body {
 
 .qr-copy strong {
   font-size: 14px;
-}
-
-.qr-copy p {
-  margin: 0;
-  font-size: 13px;
-  color: var(--apple-secondary);
-}
-
-.qr-copy span {
-  font-size: 11.5px;
-  color: var(--apple-secondary);
 }
 
 /* 表单与开关列表 */
@@ -1468,6 +1657,63 @@ body {
   gap: 8px;
 }
 
+.watch-dialog {
+  width: min(500px, calc(100vw - 32px));
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.watch-dialog[open] {
+  display: grid;
+  gap: 14px;
+}
+
+.watch-dialog p,
+.watch-dialog .apple-check-row strong + span {
+  display: block;
+  margin: 0;
+  color: var(--apple-secondary);
+  font-size: 12.5px;
+}
+
+.watch-dialog [role="alert"] {
+  color: var(--apple-red);
+}
+
+.watch-dialog textarea,
+.watch-dialog select {
+  width: 100%;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--apple-divider-strong);
+  border-radius: 10px;
+  background: var(--apple-canvas);
+  color: var(--apple-ink);
+  font: inherit;
+  resize: vertical;
+}
+
+.import-rows {
+  max-height: min(35vh, 320px);
+  overflow: auto;
+  border-block: 1px solid var(--apple-divider);
+}
+
+.import-rows > div {
+  display: grid;
+  grid-template-columns: 56px 1fr;
+  gap: 8px;
+  padding: 6px 0;
+}
+
+.watch-dialog .product-verification-actions {
+  flex-wrap: wrap;
+}
+
+.watch-dialog .product-verification-actions .text-action {
+  margin-right: auto;
+}
+
 .remote-browser-box {
   margin-top: 12px;
   border-radius: 14px;
@@ -1603,41 +1849,162 @@ body {
 }
 
 @media (max-width: 1080px) {
+  .apple-notice {
+    position: fixed;
+    z-index: 20;
+    bottom: max(12px, env(safe-area-inset-bottom));
+    left: 12px;
+    right: 12px;
+    max-width: 580px;
+    margin: 0 auto;
+    border: 1px solid var(--apple-divider-strong);
+    box-shadow: 0 4px 16px rgb(0 0 0 / 12%);
+  }
   .macos-window {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
   }
   .macos-sidebar {
     position: static;
     height: auto;
+    padding: 12px 24px;
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
     border-right: 0;
     border-bottom: 1px solid var(--apple-divider);
   }
-  .apple-main-split,
-  .apple-settings-grid,
-  .sms-grid-row {
-    grid-template-columns: 1fr;
+  .sidebar-brand {
+    padding: 0;
+    border: 0;
   }
-  .apple-metrics-grid,
+  .sidebar-section-title,
+  .sidebar-footer,
+  .apple-subtitle {
+    display: none;
+  }
+  .sidebar-nav {
+    flex-direction: row;
+    justify-content: end;
+  }
+  .sidebar-nav-btn {
+    width: auto;
+    justify-content: center;
+    gap: 8px;
+    min-height: 40px;
+  }
+  .apple-main-split,
+  .sms-grid-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .apple-list {
+    max-height: min(50vh, 480px);
+  }
   .account-cells {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 640px) {
-  .apple-nav {
-    height: auto;
-  }
-  .apple-nav-inner {
-    padding: 10px 16px;
+  .macos-sidebar {
     flex-direction: column;
-    align-items: flex-start;
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .sidebar-nav {
+    width: 100%;
+  }
+  .sidebar-nav-btn {
+    flex: 1;
+    padding: 0 4px;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .nav-btn-count,
+  .sidebar-nav-btn .apple-dot {
+    display: none;
+  }
+  .content-header {
+    padding: 14px 16px;
+  }
+  .header-titles h1,
+  .detail-heading h2 {
+    font-size: 18px;
+  }
+  .page-body {
+    padding: 12px 12px 32px;
+    gap: 12px;
   }
   .apple-search-form {
     flex-direction: column;
     align-items: stretch;
   }
-  .apple-metrics-grid,
-  .account-cells {
-    grid-template-columns: 1fr;
+  .apple-search-form input {
+    flex: none;
+  }
+  .apple-search-form input,
+  .apple-field input,
+  .watchlist-search-box input,
+  .target-actions input {
+    min-width: 0;
+    font-size: 16px;
+    height: 42px;
+  }
+  .apple-search-bar,
+  .detail-surface,
+  .surface-header,
+  .watchlist-toolbar,
+  .settings-body {
+    padding: 14px;
+  }
+  .item-actions button,
+  .price-target button,
+  .apple-segmented button,
+  .settings-body .button-group button,
+  .detail-meta .text-action {
+    min-height: 36px;
+  }
+  .detail-top-bar {
+    gap: 14px;
+    padding-bottom: 14px;
+  }
+  .detail-btns {
+    width: 100%;
+    gap: 8px;
+  }
+  .detail-btns > * {
+    flex: 1;
+    height: 42px;
+    padding-inline: 10px;
+  }
+  .detail-stack {
+    margin-top: 12px;
+    gap: 14px;
+  }
+  .price-target {
+    margin-top: 6px;
+  }
+  .apple-metrics-grid {
+    gap: 8px;
+  }
+  .apple-metric-tile {
+    padding: 12px 10px;
+  }
+  .tile-price,
+  .tile-price-sm {
+    font-size: clamp(16px, 4.6vw, 20px);
+  }
+  .qr-card-row {
+    flex-direction: column;
+  }
+  .apple-segmented,
+  .surface-header,
+  .remote-tip-row,
+  .field-inline {
+    flex-wrap: wrap;
+  }
+  .remote-input-bar input,
+  .remote-url-pill {
+    min-width: min(180px, 100%);
   }
 }

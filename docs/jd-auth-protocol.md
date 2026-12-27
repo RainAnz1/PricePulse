@@ -1,6 +1,6 @@
 # 京东 (JD.com) 网页扫码登录与会话持久化协议文档
 
-> 基于京东官方登录页 (`https://passport.jd.com/new/login.aspx` 及 `login.qrcode.2024.js`) 协议整理，已完整接入 [`apps/api/src/sessions.ts`](../apps/api/src/sessions.ts) 与 [`apps/web/src/main.tsx`](../apps/web/src/main.tsx)。
+> 基于京东官方登录页 (`https://passport.jd.com/new/login.aspx` 及 `login.qrcode.2024.js`) 协议整理。对应实现见[服务端会话](../apps/api/src/sessions.ts)、[前端状态管理](../apps/web/src/accounts.ts)和[登录面板](../apps/web/src/AccountPanel.tsx)。
 
 ---
 
@@ -77,6 +77,7 @@
 
 - **持久化文件位置**：`.local-data/PriceDrop/sessions/jd.json`（已被 `.gitignore` 忽略，不会泄露至 Git 仓库）
 - **项目内部 API**：
-  - `POST /api/sessions/jd/qrcode/start`：获取 base64 二维码图片与 `wlfstk_smdl` token
+  - `POST /api/sessions/jd/qrcode/start` 返回二维码图片 `qrImage` 和有效时间。扫码令牌与轮询地址由服务端保管，响应中不再返回 `token` 和 `protocol`。
   - `GET /api/sessions/jd/qrcode/status`：轮询扫码状态，当 `code === 200` 时自动完成 Ticket 校验并落盘保存 Cookie
-  - `GET /api/sessions/jd/status` & `POST /api/sessions/jd/check`：检查本地已保存的京东登录态有效性
+  - `GET /api/sessions/jd/status` 和 `POST /api/sessions/jd/keepalive` 会请求京东确认已保存的会话。暂时无法确认时保留本地凭据，并返回 `unverified`。手机版凭据是否已保存由 `mobileLoginReady` 单独标识。
+  - `POST /api/sessions/jd/check` 会先检查远程登录页，再检查已保存的会话。账号面板的「检查京东状态」只调用状态接口。
