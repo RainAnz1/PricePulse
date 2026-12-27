@@ -68,8 +68,11 @@ function validFeishuFields(value: Partial<FeishuWebhookConfig>) {
 export function loadFeishuConfig(strict = false): FeishuWebhookConfig {
   let parsed: Partial<FeishuWebhookConfig> = {};
   try {
-    const data = JSON.parse(readFileSync(getFeishuConfigPath(), 'utf-8'));
-    if (!validFeishuFields(data)) throw new Error('Invalid Feishu configuration');
+    const data = JSON.parse(readFileSync(getFeishuConfigPath(), 'utf-8').replace(/^\uFEFF/, ''));
+    if (!validFeishuFields(data) || (data.version !== undefined && typeof data.version !== 'string') ||
+        (data.updatedAt !== undefined && typeof data.updatedAt !== 'string')) {
+      throw new Error('Invalid Feishu configuration');
+    }
     parsed = data;
   } catch (error) {
     // 配置不可读时暂停后台通知，不能阻塞商品入库或允许设置页覆盖原文件。
@@ -78,18 +81,14 @@ export function loadFeishuConfig(strict = false): FeishuWebhookConfig {
     }
   }
   return {
+    ...parsed,
     webhookUrl: parsed.webhookUrl?.trim() ?? '',
     secret: parsed.secret?.trim() ?? '',
     enabled: parsed.enabled ?? Boolean(parsed.webhookUrl),
     notifyOnPriceDrop: parsed.notifyOnPriceDrop ?? true,
     notifyOnDelist: parsed.notifyOnDelist ?? true,
     notifyOnSessionExpire: parsed.notifyOnSessionExpire ?? true,
-    updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
-    version: typeof parsed.version === 'string' ? parsed.version : undefined,
-    lastPushAt: parsed.lastPushAt,
-    lastPushStatus: parsed.lastPushStatus,
-    lastPushKind: parsed.lastPushKind,
-    lastPushMessage: parsed.lastPushMessage,
+    updatedAt: parsed.updatedAt ?? '',
   };
 }
 
@@ -108,7 +107,11 @@ function publicFeishuConfig(config: FeishuWebhookConfig) {
   };
 }
 
-function checkConfigVersion(config: FeishuWebhookConfig, expected?: string) {
+function checkConfigVersion(req: Request, config: FeishuWebhookConfig, expected?: string) {
+  // A tab opened before the upgrade can still submit the old robot's credentials.
+  if (expected === undefined && (req.get('origin') || req.get('sec-fetch-site'))) {
+    throw new ConflictException('当前页面缺少飞书设置版本，请刷新页面后再操作');
+  }
   if (expected !== undefined && expected !== (config.version ?? config.updatedAt)) {
     throw new ConflictException('飞书设置已在其他页面修改，请重新读取后再操作');
   }
@@ -372,11 +375,20 @@ export class FeishuController {
       throw new BadRequestException('飞书设置格式不正确');
     }
     const current = loadFeishuConfig(true);
-    checkConfigVersion(current, body.expectedVersion);
+    checkConfigVersion(req, current, body.expectedVersion);
     const newUrl = body.webhookUrl?.trim();
     const newSecret = body.secret?.trim();
     if ((body.clearWebhook && (newUrl || newSecret)) || (body.clearSecret && newSecret)) {
       throw new BadRequestException('请分别执行清除或替换操作');
+    }
+    // Legacy scripts used blank fields to delete credentials. Never silently keep sending.
+    if (body.expectedVersion === undefined && !body.clearWebhook) {
+      if (newUrl === '' && current.webhookUrl && body.clearWebhook === undefined) {
+        throw new BadRequestException('保留已有地址请省略 webhookUrl，移除机器人和密钥请传 clearWebhook: true');
+      }
+      if (newSecret === '' && current.secret && body.clearSecret === undefined) {
+        throw new BadRequestException('保留已有密钥请省略 secret，仅清除签名密钥请传 clearSecret: true');
+      }
     }
     if (newUrl && !/^https:\/\/open\.(?:feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/[a-zA-Z0-9_-]+$/.test(newUrl)) {
       throw new BadRequestException('请输入有效的飞书自定义机器人 Webhook 地址（https://open.feishu.cn/open-apis/bot/v2/hook/...）');
@@ -388,6 +400,7 @@ export class FeishuController {
     }
     const sameRobot = webhookUrl === current.webhookUrl && secret === current.secret;
     const saved = saveFeishuConfig({
+      ...current,
       webhookUrl,
       secret,
       enabled: Boolean(webhookUrl) && (body.enabled ?? (current.webhookUrl ? current.enabled : true)),
@@ -411,7 +424,7 @@ export class FeishuController {
   async sendTest(@Req() req: Request, @Body() body?: { expectedVersion?: string }) {
     validateOrigin(req);
     const cfg = loadFeishuConfig(true);
-    checkConfigVersion(cfg, body?.expectedVersion);
+    checkConfigVersion(req, cfg, body?.expectedVersion);
     if (!cfg.webhookUrl) {
       throw new BadRequestException('请先填写并保存飞书机器人 Webhook 地址');
     }
