@@ -22,6 +22,11 @@ const {
 
 test('JD uses the displayed offer in either order and preserves a lower reference price', () => {
   assert.deepEqual(readJdDisplayedPrice('¥699 到手价 ¥799'), { price: 699, subsidy: false });
+  assert.deepEqual(readJdDisplayedPrice('¥799 领券后到手价：¥699'), { price: 699, subsidy: false });
+  assert.deepEqual(readJdDisplayedPrice('¥899 国补价: ¥699'), { price: 699, subsidy: true });
+  for (const price of ['99元起', '99 元至 199 元', '99元/期']) {
+    assert.deepEqual(readJdDisplayedPrice('到手价 ¥' + price), { price: 0, subsidy: false });
+  }
   assert.deepEqual(readJdDisplayedPrice('京东价 ¥599\n预估到手价：￥699'), { price: 699, subsidy: false });
   assert.deepEqual(readJdDisplayedPrice('国补领后价 ¥1,279.99'), { price: 1279.99, subsidy: true });
   assert.deepEqual(readJdDisplayedPrice('¥2,898 国补领后价 ¥3,698 补贴价'), { price: 2898, subsidy: true });
@@ -240,10 +245,12 @@ test('JD mobile login saves credentials only after returning to JD with both sco
   const saved = await controller.getRemoteBrowserFrame('jd', request);
   assert.equal(saved.state, 'logged_in');
   assert.equal(saved.mobileLoginReady, true);
+  assert.equal('storagePath' in saved, false);
   assert.deepEqual(loadPersistedJdSession().cookies, {
     thor: desktop.value, pt_key: 'key-fixture', pt_pin: 'mobile-fixture',
   });
   assert.equal(page.closed, true);
+  await assert.rejects(controller.performRemoteBrowserAction('jd', { type: 'type', text: 'example' }, request), { status: 400 });
 
   t.mock.method(globalThis, 'fetch', async () => Response.json({ Identity: { IsAuthenticated: false } }));
   const status = await controller.getJdStatus();
@@ -331,8 +338,11 @@ test('temporary JD failures preserve the session and confirmed expiry sends one 
 
   savePersistedTaobaoSession({ cookies: { cookie17: 'id-only' } });
   assert.equal((await new SessionsController().getTaobaoStatus()).state, 'login_required');
-  savePersistedTaobaoSession({ cookies: { sgcookie: 'fixture', tracknick: 'test' } });
-  assert.equal((await new SessionsController().getTaobaoStatus()).state, 'logged_in');
+  savePersistedTaobaoSession({ cookies: { sgcookie: 'fixture', tracknick: 'test' }, mobile: 'fixture-mobile' });
+  const status = await new SessionsController().getTaobaoStatus();
+  assert.equal(status.state, 'logged_in');
+  assert.equal('mobile' in status, false);
+  assert.equal('storagePath' in status, false);
 });
 
 test('Taobao product verification is reported separately from login expiry', async t => {
@@ -482,6 +492,17 @@ test('manual Taobao verification resumes the same page and is available only to 
   assert.deepEqual(await controller.cancelVerification(otherBrowser), { ok: true });
   assert.equal(page.close.mock.callCount(), 2);
   await assert.rejects(controller.getVerificationFrame(otherBrowser), { status: 410 });
+
+  // The original verification page must not write into a resumed monitoring session.
+  closed = false;
+  await assert.rejects(controller.refreshOne(product.key, owner), error => error.getResponse().verificationAvailable === true);
+  controller.setMonitoring(product.key, { paused: true }, owner);
+  controller.setMonitoring(product.key, { paused: false }, owner);
+  verified = true;
+  await assert.rejects(controller.confirmVerification(owner), { status: 409 });
+  assert.equal(page.close.mock.callCount(), 3);
+  assert.equal(controller.list().products[0].priceHistory.length, 1);
+  assert.equal(controller.list().products[0].awaitingRefresh, true);
 });
 
 test('JD stops after a confirmed frequency restriction and does not try other routes', async t => {
