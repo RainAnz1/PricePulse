@@ -39,11 +39,13 @@ function watchlist(t) {
   const quote = { finalPrice: 100, inStock: true };
   const scrape = async ({ skuId }) => {
     visited.push(skuId);
-    if (quote.error) throw quote.error;
+    const { wait, error, inStock, finalPrice } = quote;
+    if (wait) await wait;
+    if (error) throw error;
     return {
       title: '测试商品', imageUrl: '', shopName: '测试店铺', brandName: '测试品牌', spec: '默认规格',
-      category: '', inStock: quote.inStock, stockText: quote.inStock ? '现货' : '无货',
-      pagePrice: 159, finalPrice: quote.finalPrice, couponPrice: null, subsidyPrice: null,
+      category: '', inStock, stockText: inStock ? '现货' : '无货',
+      pagePrice: 159, finalPrice, couponPrice: null, subsidyPrice: null,
       coupons: [], couponDiscount: 0, hasSubsidy: false, subsidyLabel: null, subsidyDiscount: 0,
     };
   };
@@ -142,4 +144,77 @@ test('only-new-low alerts ignore ordinary drops and ties without suppressing tar
   assert.equal(prices.mock.calls[1].arguments[0].targetPrice, 115);
   assert.equal(delists.mock.callCount(), 1);
   assert.equal(product.allTimeLow, 90);
+});
+
+test('a pause invalidates in-flight samples and an immediate refresh after resume uses a new job', async t => {
+  const { controller, quote, prices, tick, visited } = watchlist(t);
+  controller.importLinks({ text: jd, confirm: true }, req);
+  const [{ key }] = controller.list().products;
+  const initial = await controller.refreshOne(key, req);
+  assert.equal(initial.product.spec, '默认规格');
+  let release;
+  quote.finalPrice = 50;
+  quote.wait = new Promise(resolve => { release = resolve; });
+  const oldScan = tick(60);
+  assert.equal(visited.length, 2);
+  controller.setMonitoring(key, { paused: true }, req);
+  const resumed = controller.setMonitoring(key, { paused: false }, req);
+  assert.equal(resumed.product.awaitingRefresh, true);
+  delete quote.wait;
+  quote.finalPrice = 125;
+  const freshScan = controller.refreshOne(key, req);
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  await oldScan;
+  const { product } = await freshScan;
+  assert.deepEqual(product.priceHistory.map(point => point.finalPrice), [100, 125]);
+  assert.equal(visited.length, 3);
+  assert.equal(prices.mock.callCount(), 0);
+  assert.equal(product.lastCollectionError, undefined);
+  assert.equal(product.awaitingRefresh, undefined);
+});
+
+test('only a confirmed rejection can retry, once, on a later scheduled target match', async t => {
+  const { controller, quote, prices, tick, setMinute } = watchlist(t);
+  const { key } = await controller.parse(jd, req);
+  controller.setTarget(key, { targetPrice: 90 }, req);
+  prices.mock.mockImplementation(async () => ({ ok: false, status: 'error', configVersion: 'fixture' }));
+  setMinute(1);
+  quote.finalPrice = 90;
+  await controller.refreshOne(key, req);
+  setMinute(2);
+  await controller.refreshOne(key, req);
+  assert.equal(prices.mock.callCount(), 1);
+  quote.finalPrice = null;
+  await tick(62);
+  assert.equal(prices.mock.callCount(), 1);
+  quote.finalPrice = 85;
+  await tick(122);
+  assert.equal(prices.mock.calls[1].arguments[2], 'fixture');
+  await tick(182);
+  assert.equal(prices.mock.callCount(), 2);
+  quote.finalPrice = 100;
+  await tick(242);
+  prices.mock.mockImplementation(async () => ({ ok: false, status: 'unknown', configVersion: 'fixture' }));
+  quote.finalPrice = 85;
+  await tick(302);
+  await tick(362);
+  assert.equal(prices.mock.callCount(), 3);
+});
+
+test('replacing a target while delivery is pending never re-arms the old notification', async t => {
+  const { controller, quote, prices, tick, setMinute } = watchlist(t);
+  const { key } = await controller.parse(jd, req);
+  controller.setTarget(key, { targetPrice: 95 }, req);
+  prices.mock.mockImplementation(async () => {
+    controller.setTarget(key, { targetPrice: null }, req);
+    controller.setTarget(key, { targetPrice: 95 }, req);
+    return { ok: false, status: 'error', configVersion: 'fixture' };
+  });
+  setMinute(1);
+  quote.finalPrice = 90;
+  const { product } = await controller.refreshOne(key, req);
+  assert.equal(product.targetRetryVersion, undefined);
+  await tick(61);
+  assert.equal(prices.mock.callCount(), 1);
 });

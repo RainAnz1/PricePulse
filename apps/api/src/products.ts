@@ -64,11 +64,13 @@ export interface MonitoredProduct extends CollectedProduct {
   lastDropAmount: number;
   targetPrice?: number;
   targetReached?: boolean;
+  targetVersion?: string;
   targetRetryVersion?: string;
   intervalHours?: number;
   onlyNewLow?: boolean;
   firstCheckAt?: string;
   pausedAt?: string;
+  monitoringVersion?: string;
   awaitingRefresh?: boolean;
   historySource: 'fetched_or_realtime' | 'realtime' | 'observed';
   priceHistory: PriceHistoryPoint[];
@@ -294,6 +296,7 @@ interface ProductScrapeResult {
 
 interface ProductScrapeRequest {
   key: string;
+  identity: ProductIdentity;
   response: Promise<ProductScrapeResult>;
 }
 
@@ -306,14 +309,25 @@ type ProductCollectionOptions = TaobaoCollectionOptions & {
 let activeScrape: (ProductScrapeRequest & { finished: Promise<void> }) | undefined;
 let pendingScrape: ProductScrapeRequest | undefined;
 
-// 淘宝验证恢复复用同一 identity，校验原监控项可防止旧采集写回已移除或重新添加的商品。
-const originalCreatedAt = new WeakMap<ProductIdentity, string>();
+// A verification page may outlive its queue slot. Keep its original observation and
+// monitoring session so an old page cannot undo a later refresh or pause/resume.
+type CollectionTarget = Pick<MonitoredProduct, 'createdAt' | 'monitoringVersion' | 'updatedAt'>;
+const collectionTargets = new WeakMap<ProductIdentity, CollectionTarget>();
+
+function trackCollection(identity: ProductIdentity, { createdAt, monitoringVersion, updatedAt }: CollectionTarget) {
+  collectionTargets.set(identity, { createdAt, monitoringVersion, updatedAt });
+}
 
 function checkCollectionTarget(identity: ProductIdentity, product?: MonitoredProduct) {
-  if (originalCreatedAt.has(identity) && (!product || product.createdAt !== originalCreatedAt.get(identity))) {
+  const original = collectionTargets.get(identity);
+  if (original && (!product || product.createdAt !== original.createdAt)) {
     throw new NotFoundException('原监控商品已移除，本次采集未保存');
   }
   if (product?.pausedAt) throw new ConflictException('该规格已暂停监控，本次采集未保存');
+  if (product && (!original || product.monitoringVersion !== original.monitoringVersion ||
+      product.updatedAt !== original.updatedAt)) {
+    throw new ConflictException('该规格已有新记录或曾暂停监控，本次采集未保存，请核对最新记录');
+  }
 }
 
 function productKey(identity: ProductIdentity): string {
@@ -342,7 +356,7 @@ export async function scrapeAndUpsertProduct(
   if (original?.pausedAt) {
     return { product: original, isNew: false, priceDropped: false, feishuPushed: false };
   }
-  if (original) originalCreatedAt.set(identity, original.createdAt);
+  if (original) trackCollection(identity, original);
   if (identity.platform === 'jd' && original && firstCheckTime(original) > Date.now()) {
     return { product: original, isNew: false, priceDropped: false, feishuPushed: false };
   }
@@ -353,6 +367,10 @@ export async function scrapeAndUpsertProduct(
     if (saveOnJdRateLimit && identity.platform === 'jd' && collectionErrorCode(error) === 'JD_RATE_LIMITED') {
       const products = loadMonitoredProducts();
       const existing = products.find(product => product.key === key);
+      // Multiple callers can share the first rate-limited scrape. Only the first saves the link.
+      if (!original && existing && !existing.pausedAt && firstCheckTime(existing) > Date.now()) {
+        return { product: existing, isNew: false, priceDropped: false, feishuPushed: false };
+      }
       checkCollectionTarget(identity, existing);
       if (!existing) {
         const product = pendingProduct(identity, key, firstJdRetryDelay);
@@ -412,8 +430,14 @@ function pendingProduct(identity: ProductIdentity, key: string, delay = 0): Moni
 function enqueueProductScrape(
   identity: ProductIdentity, key: string, { access, waitForSlot, automatic }: ProductCollectionOptions,
 ): Promise<ProductScrapeResult> {
-  if (activeScrape?.key === key) return activeScrape.response;
-  if (pendingScrape?.key === key) return pendingScrape.response;
+  for (const request of [activeScrape, pendingScrape]) {
+    if (request?.key !== key) continue;
+    const queued = collectionTargets.get(request.identity);
+    const current = collectionTargets.get(identity);
+    if (queued?.createdAt === current?.createdAt && queued?.monitoringVersion === current?.monitoringVersion) {
+      return request.response;
+    }
+  }
   if (!activeScrape && !pendingScrape) return startProductScrape(identity, key, { access, automatic });
   if (!waitForSlot) throw new ServiceUnavailableException('服务端正在采集另一个商品');
   if (!activeScrape || pendingScrape) throw productCollectionBusy(key, 'queue_full');
@@ -434,7 +458,7 @@ function enqueueProductScrape(
       clearTimeout(waitTimer);
       if (pendingScrape?.response === response) pendingScrape = undefined;
     });
-  pendingScrape = { key, response };
+  pendingScrape = { key, identity, response };
   return response;
 }
 
@@ -465,7 +489,7 @@ function startProductScrape(
   const response = Promise.race([work, timeout]);
   // Keep the browser slot occupied until the timed-out page has closed.
   const finished = work.then(releaseSlot, releaseSlot);
-  activeScrape = { key, response, finished };
+  activeScrape = { key, identity, response, finished };
   return response;
 }
 
@@ -502,7 +526,7 @@ async function scrapeAndSaveProduct(
     signal.throwIfAborted();
   } catch (error) {
     const limited = identity.platform === 'jd' && collectionErrorCode(error) === 'JD_RATE_LIMITED';
-    if (options.automatic || (limited && originalCreatedAt.has(identity))) {
+    if (options.automatic || (limited && collectionTargets.has(identity))) {
       const products = loadMonitoredProducts();
       const target = requireProduct(products, key);
       checkCollectionTarget(identity, target);
@@ -572,7 +596,7 @@ async function scrapeAndSaveProduct(
     imageUrl: scraped.imageUrl || existing?.imageUrl || '',
     shopName: scraped.shopName || knownShop || '店铺待确认',
     brandName: scraped.brandName === '京东商品' ? existingJd?.brandName || scraped.brandName : scraped.brandName,
-    spec: scraped.spec === '默认规格' ? existingJd?.spec || scraped.spec : scraped.spec,
+    spec: scraped.spec === '默认规格' && existingJd?.priceHistory.length ? existingJd.spec || scraped.spec : scraped.spec,
     category: scraped.category || existingJd?.category || '',
     inStock: scraped.inStock,
     stockText: scraped.stockText,
@@ -591,9 +615,11 @@ async function scrapeAndSaveProduct(
     initialPrice: existing?.initialPrice ?? (scraped.inStock ? finalPrice : null),
     previousFinalPrice,
     lastDropAmount,
+    ...(existing?.monitoringVersion ? { monitoringVersion: existing.monitoringVersion } : {}),
     ...(existing?.intervalHours ? { intervalHours: existing.intervalHours } : {}),
     ...(existing?.onlyNewLow !== undefined ? { onlyNewLow: existing.onlyNewLow } : {}),
     ...(targetPrice != null ? { targetPrice, targetReached } : {}),
+    ...(existing?.targetVersion ? { targetVersion: existing.targetVersion } : {}),
     ...(pendingRetry !== undefined && retryVersion === undefined ? { targetRetryVersion: pendingRetry } : {}),
     historySource: 'observed',
     priceHistory,
@@ -671,6 +697,7 @@ function rememberRejectedTarget(sent: MonitoredProduct, configVersion: string) {
     const products = loadMonitoredProducts();
     const current = findProduct(products, sent.key);
     if (!current || current.createdAt !== sent.createdAt || current.updatedAt !== sent.updatedAt ||
+        current.monitoringVersion !== sent.monitoringVersion || current.targetVersion !== sent.targetVersion ||
         current.pausedAt || current.awaitingRefresh || current.targetPrice !== sent.targetPrice || !current.targetReached) return;
     current.targetRetryVersion = configVersion;
     saveMonitoredProducts(products, current.key);
@@ -721,7 +748,7 @@ async function collectNextDueProduct() {
     saveMonitoredProducts(products, next.key);
     return;
   }
-  originalCreatedAt.set(identity, next.createdAt);
+  trackCollection(identity, next);
   await startProductScrape(identity, next.key, { automatic: true }, products);
 }
 
@@ -888,6 +915,7 @@ export class ProductsController implements OnModuleInit, OnModuleDestroy {
     if (Boolean(product.pausedAt) !== body.paused) {
       if (body.paused) {
         product.pausedAt = new Date().toISOString();
+        product.monitoringVersion = randomUUID();
         delete product.targetRetryVersion;
       } else {
         delete product.pausedAt;
@@ -951,8 +979,10 @@ export class ProductsController implements OnModuleInit, OnModuleDestroy {
     if (target === null) {
       delete product.targetPrice;
       delete product.targetReached;
+      delete product.targetVersion;
     } else {
       product.targetPrice = target;
+      product.targetVersion = randomUUID();
       // Saving a preference should not send a notification for an already visible offer.
       product.targetReached = !product.pausedAt && !product.awaitingRefresh && !product.lastCollectionError && product.inStock &&
         product.finalPrice !== null && product.finalPrice <= target;
