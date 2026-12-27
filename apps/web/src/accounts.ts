@@ -13,6 +13,7 @@ export interface PlatformSessionInfo {
   keepAliveCount?: number;
   cookieCount?: number;
   mobileLoginReady?: boolean;
+  canClearSession?: boolean;
   message: string;
 }
 

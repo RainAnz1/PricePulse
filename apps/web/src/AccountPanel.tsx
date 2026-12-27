@@ -128,7 +128,7 @@ export function AccountPanel({ account }: { account: Account }) {
             onClick={() => expanded ? account.collapse() : account.selectMethod('qrcode')}>
             {expanded ? '收起登录面板' : saved ? '切换账号' : `登录${name}`}
           </button>
-          {saved && <button type="button" className="apple-btn-danger sm" disabled={Boolean(busy) || loginActive}
+          {(saved || session?.canClearSession) && <button type="button" className="apple-btn-danger sm" disabled={Boolean(busy) || loginActive}
             onClick={() => void run('logout')}>{busy === 'logout' ? '退出中…' : '退出账号'}</button>}
         </div>
         {expanded && (

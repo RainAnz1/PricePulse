@@ -10,6 +10,7 @@ import {
   Param,
   Post,
   Req,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { chromium, BrowserContext, Page } from 'playwright';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
@@ -162,22 +163,73 @@ export interface PersistedTaobaoSession {
   };
 }
 
-export function loadPersistedTaobaoSession(): PersistedTaobaoSession | null {
-  const filePath = getTaobaoSessionFilePath();
-  if (!existsSync(filePath)) return null;
+type PersistedSession = PersistedJdSession | PersistedTaobaoSession;
+
+function unreadableSession(name: string) {
+  return {
+    state: 'unverified' as const,
+    canClearSession: true,
+    message: `${name}登录凭据无法读取，原文件已保留。请检查权限或恢复备份。选择「退出账号」将移除原凭据。`,
+  };
+}
+
+function validStoredCookie(item: StoredCookieItem): boolean {
+  return Boolean(item && typeof item.name === 'string' && typeof item.value === 'string' &&
+    typeof item.domain === 'string' && typeof item.path === 'string');
+}
+
+function readSessionFile<T extends PersistedSession>(platform: T['platform'], strict: boolean): T | null {
+  const filePath = sessionPath(platform);
   try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf-8')) as PersistedTaobaoSession;
-    if (!parsed || !parsed.cookies || Object.keys(parsed.cookies).length === 0) return null;
+    const parsed = JSON.parse(readFileSync(filePath, 'utf-8').replace(/^\uFEFF/, '')) as T;
+    const cookies = parsed?.cookies;
+    if (!cookies || typeof cookies !== 'object' || Array.isArray(cookies) ||
+        !Object.keys(cookies).length || Object.values(cookies).some(value => typeof value !== 'string') ||
+        (parsed.platform != null && parsed.platform !== platform) ||
+        (parsed.cookieHeader != null && typeof parsed.cookieHeader !== 'string') ||
+        (parsed.cookieList != null && (!Array.isArray(parsed.cookieList) || !parsed.cookieList.every(validStoredCookie)))) {
+      throw new Error('Invalid session data');
+    }
+    parsed.platform ??= platform;
+    if (!parsed.cookieHeader) parsed.cookieHeader = buildCookieHeader(cookies);
     return parsed;
-  } catch {
-    return null;
+  } catch (error) {
+    if (!strict || (error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    const name = platform === 'jd' ? '京东' : '淘宝';
+    throw new ServiceUnavailableException(name + '登录凭据无法读取，已保留原文件。请检查权限、恢复备份，或退出该账号后重新登录。');
+  }
+}
+
+// 保活响应只有名称和值。遇到同名多作用域、原值不符时保留浏览器记录。
+function rotatedCookieList(session: PersistedSession, refreshed: Record<string, string>) {
+  const list = session.cookieList;
+  if (!list?.length || !Object.keys(refreshed).length) return list;
+  const counts = new Map<string, number>();
+  for (const { name } of list) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return list.map(item => {
+    const value = refreshed[item.name];
+    if (!Object.hasOwn(refreshed, item.name) || !value || value === item.value || !accountDomains[session.platform].test(item.domain) ||
+        counts.get(item.name) !== 1 || session.cookies[item.name] !== item.value) return item;
+    return { ...item, value };
+  });
+}
+
+export function loadPersistedTaobaoSession(strict = false): PersistedTaobaoSession | null {
+  return readSessionFile<PersistedTaobaoSession>('taobao', strict);
+}
+
+function persistSession(filePath: string, session: PersistedSession) {
+  writeLocalJson(filePath, session);
+  // A saved session always takes precedence over a previous logout marker.
+  if (existsSync(filePath + '.signed-out')) {
+    try { unlinkSync(filePath + '.signed-out'); } catch { /* The session itself is already committed. */ }
   }
 }
 
 export function savePersistedTaobaoSession(
   incoming: Partial<PersistedTaobaoSession> & { cookies: Record<string, string> },
 ): PersistedTaobaoSession {
-  const existing = loadPersistedTaobaoSession();
+  const existing = loadPersistedTaobaoSession(true);
   const mergedCookies = incoming.cookies;
   const rawNick =
     incoming.nick ||
@@ -192,6 +244,7 @@ export function savePersistedTaobaoSession(
     rawNick;
 
   const session: PersistedTaobaoSession = {
+    ...incoming,
     platform: 'taobao',
     nick: rawNick,
     uid: rawUid,
@@ -213,7 +266,7 @@ export function savePersistedTaobaoSession(
   };
 
   const filePath = getTaobaoSessionFilePath();
-  writeLocalJson(filePath, session);
+  persistSession(filePath, session);
   return session;
 }
 
@@ -276,32 +329,22 @@ function decodeCookieValue(raw?: string): string {
 }
 
 function usableJdNickname(value?: string): string {
-  const nickname = value?.trim() || '';
+  const nickname = typeof value === 'string' ? value.trim() : '';
   return nickname.includes('\uFFFD') || nickname === '京东用户' ? '' : nickname;
 }
 
-export function loadPersistedJdSession(): PersistedJdSession | null {
-  const filePath = getJdSessionFilePath();
-  if (!existsSync(filePath)) return null;
-  try {
-    const content = readFileSync(filePath, 'utf-8');
-    const parsed = JSON.parse(content) as PersistedJdSession;
-    if (!parsed || !parsed.cookies || Object.keys(parsed.cookies).length === 0) {
-      return null;
-    }
-    if (!usableJdNickname(parsed.nickname)) {
-      parsed.nickname = usableJdNickname(decodeCookieValue(parsed.cookies.unick)) || usableJdNickname(parsed.pin) || '京东用户';
-    }
-    return parsed;
-  } catch {
-    return null;
+export function loadPersistedJdSession(strict = false): PersistedJdSession | null {
+  const parsed = readSessionFile<PersistedJdSession>('jd', strict);
+  if (parsed && !usableJdNickname(parsed.nickname)) {
+    parsed.nickname = usableJdNickname(decodeCookieValue(parsed.cookies.unick)) || usableJdNickname(parsed.pin) || '京东用户';
   }
+  return parsed;
 }
 
 export function savePersistedJdSession(
   incoming: Partial<PersistedJdSession> & { cookies: Record<string, string> },
 ): PersistedJdSession {
-  const existing = loadPersistedJdSession();
+  const existing = loadPersistedJdSession(true);
   const mergedCookies = incoming.cookies;
 
   const rawPin =
@@ -324,6 +367,7 @@ export function savePersistedJdSession(
   const nickname = rawNickname || pin;
 
   const session: PersistedJdSession = {
+    ...incoming,
     platform: 'jd',
     pin,
     nickname,
@@ -343,7 +387,7 @@ export function savePersistedJdSession(
   };
 
   const filePath = getJdSessionFilePath();
-  writeLocalJson(filePath, session);
+  persistSession(filePath, session);
   return session;
 }
 
@@ -545,10 +589,13 @@ async function launchSharedBrowser(profileDir: string): Promise<BrowserContext> 
   }
 }
 
+function sessionPath(platform: Platform): string {
+  return platform === 'jd' ? getJdSessionFilePath() : getTaobaoSessionFilePath();
+}
+
 function sessionFileMissing(platform: Platform): boolean {
-  const file = platform === 'jd' ? getJdSessionFilePath() : getTaobaoSessionFilePath();
   try {
-    return !statSync(file, { throwIfNoEntry: false });
+    return !statSync(sessionPath(platform), { throwIfNoEntry: false });
   } catch {
     // A permission or disk error does not establish that the user signed out.
     return false;
@@ -565,9 +612,35 @@ function removeSessionFile(file: string) {
   }
 }
 
-async function clearSignedOutCookies(platform: Platform, version: number) {
-  if (headlessAuthContext && !headlessAuthClosing && authVersion[platform] === version && sessionFileMissing(platform)) {
-    await headlessAuthContext.clearCookies({ domain: accountDomains[platform] });
+const pendingLogout: Partial<Record<Platform, Promise<void>>> = {};
+
+async function signOut(platform: Platform) {
+  if (pendingLogout[platform]) return pendingLogout[platform];
+  const file = sessionPath(platform);
+  // A missing file alone is not evidence of logout. A legacy Chromium profile may
+  // contain the user's only remaining cookies. Record explicit logout even when idle.
+  writeLocalJson(file + '.signed-out', { signedOut: true });
+  removeSessionFile(file);
+  authVersion[platform]++;
+  const page = platform === 'jd' ? headlessLoginPage : headlessTbPage;
+  if (platform === 'jd') {
+    activeJdQrSession = null;
+    headlessLoginPage = null;
+  } else {
+    activeTaobaoQrSession = null;
+    headlessTbPage = null;
+  }
+  const cleanup = (async () => {
+    await page?.close().catch(() => {});
+    if (headlessAuthContext && !headlessAuthClosing) {
+      await headlessAuthContext.clearCookies({ domain: accountDomains[platform] });
+    }
+  })();
+  pendingLogout[platform] = cleanup;
+  try {
+    await cleanup;
+  } finally {
+    delete pendingLogout[platform];
   }
 }
 
@@ -575,8 +648,8 @@ async function restorePlatformCookies(context: BrowserContext, platform: Platfor
   const current = await context.cookies();
   const saved = platform === 'jd' ? loadPersistedJdSession() : loadPersistedTaobaoSession();
   if (!saved || ('authExpiredAt' in saved && saved.authExpiredAt)) {
-    // 退出时 Chromium 可能已空闲关闭，下一次启动需在打开商品页前清理遗留登录态。
-    if ((saved || sessionFileMissing(platform)) && current.some(cookie => accountDomains[platform].test(cookie.domain))) {
+    const signedOut = !saved && sessionFileMissing(platform) && existsSync(sessionPath(platform) + '.signed-out');
+    if ((saved || signedOut) && current.some(cookie => accountDomains[platform].test(cookie.domain))) {
       await context.clearCookies({ domain: accountDomains[platform] });
     }
     return;
@@ -653,7 +726,8 @@ function scheduleHeadlessIdleClose(context: BrowserContext) {
 /**
  * 全局共享单例无头浏览器上下文（京东与淘宝共用同一个 Chromium 实例与不同 Tab，彻底避免多实例 Crashpad 锁死与内存翻倍）
  */
-async function getSharedHeadlessContext(): Promise<BrowserContext> {
+async function getSharedHeadlessContext(platform: Platform): Promise<BrowserContext> {
+  if (pendingLogout[platform]) await pendingLogout[platform];
   if (headlessAuthClosing) await headlessAuthClosing;
   if (headlessAuthContext) {
     scheduleHeadlessIdleClose(headlessAuthContext);
@@ -704,7 +778,7 @@ async function getSharedHeadlessContext(): Promise<BrowserContext> {
 }
 
 export async function getJdHeadlessContext(): Promise<BrowserContext> {
-  return getSharedHeadlessContext();
+  return getSharedHeadlessContext('jd');
 }
 
 async function getOrOpenHeadlessJdLoginPage(forceLoginUrl = false): Promise<Page> {
@@ -895,6 +969,7 @@ async function checkPersistedJdSession(): Promise<JdSessionCheck> {
       pin: verified.pin || session.pin,
       nickname: verified.nickname || session.nickname,
       cookies: { ...session.cookies, ...verified.refreshedCookies },
+      cookieList: rotatedCookieList(session, verified.refreshedCookies),
       hadValidAuth: true,
       lastVerifiedAt: now,
       lastKeepAliveAt: now,
@@ -950,7 +1025,7 @@ export async function runJdSessionKeepAlive(): Promise<JdSessionCheck> {
  * 获取淘宝服务端常驻无头浏览器上下文（与京东共用全局单例 Chromium 上下文）
  */
 export async function getTaobaoHeadlessContext(): Promise<BrowserContext> {
-  return getSharedHeadlessContext();
+  return getSharedHeadlessContext('taobao');
 }
 
 async function syncTaobaoCookiesFromHeadlessContext(
@@ -997,14 +1072,15 @@ type TaobaoKeepAliveResult = {
   message: string;
 };
 
-function clearsTaobaoCredential(header: string): boolean {
-  const credential = header.match(/^\s*(?:cookie2|uc3|sgcookie|unb|tracknick|_nk_)=([^;]*)/i);
-  if (!credential) return false;
-  if (/^(?:deleted|"")?$/i.test(credential[1].trim())) return true;
+function clearedTaobaoCredential(header: string): string | null {
+  const credential = header.match(/^\s*(cookie2|uc3|sgcookie|unb|tracknick|_nk_)\s*=([^;]*)/i);
+  if (!credential) return null;
+  const name = credential[1].toLowerCase();
+  if (/^(?:deleted|"")?$/i.test(credential[2].trim())) return name;
   const maxAge = header.match(/;\s*max-age\s*=\s*(-?\d+)/i);
-  if (maxAge) return Number(maxAge[1]) <= 0;
+  if (maxAge) return Number(maxAge[1]) <= 0 ? name : null;
   const expires = header.match(/;\s*expires\s*=\s*([^;]+)/i);
-  return Boolean(expires && Date.parse(expires[1]) <= Date.now());
+  return expires && Date.parse(expires[1]) <= Date.now() ? name : null;
 }
 
 export async function runTaobaoSessionKeepAlive(): Promise<TaobaoKeepAliveResult> {
@@ -1048,9 +1124,18 @@ async function refreshTaobaoSession(): Promise<TaobaoKeepAliveResult> {
       typeof res.headers.getSetCookie === 'function'
         ? res.headers.getSetCookie()
         : [res.headers.get('set-cookie') || ''].filter(Boolean);
-    refreshed = parseSetCookieHeaders(setCookies);
-    if (setCookies.some(clearsTaobaoCredential) ||
-        (refreshed.unb && session.cookies.unb && refreshed.unb !== session.cookies.unb)) {
+    const savedNames = new Set(Object.keys(session.cookies).map(name => name.toLowerCase()));
+    for (const item of session.cookieList ?? []) savedNames.add(item.name.toLowerCase());
+    const updates: string[] = [];
+    for (const header of setCookies) {
+      const cleared = clearedTaobaoCredential(header);
+      if (!cleared) updates.push(header);
+      else if (savedNames.has(cleared)) {
+        return { ok: false, session: null, message: '淘宝返回的凭据已过期，本次未更新，请重新确认登录' };
+      }
+    }
+    refreshed = parseSetCookieHeaders(updates);
+    if (refreshed.unb && session.cookies.unb && refreshed.unb !== session.cookies.unb) {
       return { ok: false, session: null, message: '淘宝返回的凭据已过期或与原账号不一致，本次未更新，请重新确认登录' };
     }
   } catch {
@@ -1067,6 +1152,7 @@ async function refreshTaobaoSession(): Promise<TaobaoKeepAliveResult> {
   const updated = savePersistedTaobaoSession({
     ...latest,
     cookies: { ...latest.cookies, ...refreshed },
+    cookieList: rotatedCookieList(latest, refreshed),
     lastKeepAliveAt: new Date().toISOString(),
     keepAliveCount: (latest.keepAliveCount ?? 0) + 1,
   });
@@ -1138,7 +1224,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
     platform: Platform,
     options?: { keepCurrent?: boolean; jdMobile?: boolean },
   ): Promise<Page> {
-    const context = await getSharedHeadlessContext();
+    const context = await getSharedHeadlessContext(platform);
     let page = platform === 'jd' ? headlessLoginPage : headlessTbPage;
     if (!page || page.isClosed()) {
       page = await context.newPage();
@@ -1948,7 +2034,12 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
   @Get('jd/status')
   @Header('Cache-Control', 'no-store')
   async getJdStatus() {
-    return this.jdSessionResponse(await runJdSessionKeepAlive());
+    const result = await runJdSessionKeepAlive();
+    if (result.state === 'login_required' && !sessionFileMissing('jd')) {
+      if (!loadPersistedJdSession()) return unreadableSession('京东');
+      return { ...this.jdSessionResponse(result), canClearSession: true };
+    }
+    return this.jdSessionResponse(result);
   }
 
   @Post('jd/keepalive')
@@ -1964,13 +2055,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
   @Post('jd/logout')
   async logoutJd(@Req() req: Request) {
     validateOrigin(req);
-    removeSessionFile(getJdSessionFilePath());
-    const version = ++authVersion.jd;
-    activeJdQrSession = null;
-    const page = headlessLoginPage;
-    headlessLoginPage = null;
-    await page?.close().catch(() => {});
-    await clearSignedOutCookies('jd', version);
+    await signOut('jd');
     return {
       state: 'login_required',
       nickname: '未登录',
@@ -2278,6 +2363,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
   @Header('Cache-Control', 'no-store')
   async getTaobaoStatus() {
     const saved = loadPersistedTaobaoSession();
+    if (!saved && !sessionFileMissing('taobao')) return unreadableSession('淘宝');
     const hasCoreAuthCookie = saved && hasTaobaoAuth(saved.cookies);
     if (saved && hasCoreAuthCookie && Object.keys(saved.cookies).length > 0) {
       return {
@@ -2297,6 +2383,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
       nickname: '未登录',
       pin: '—',
       cookieCount: 0,
+      canClearSession: Boolean(saved),
       message: saved
         ? '本地保存的淘宝登录凭据不完整，请重新登录'
         : '尚未保存淘宝 / 天猫登录态，请使用下方「淘宝 App 扫码登录」或「手机号短信验证码登录」',
@@ -2333,13 +2420,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
   @Post('taobao/logout')
   async logoutTaobao(@Req() req: Request) {
     validateOrigin(req);
-    removeSessionFile(getTaobaoSessionFilePath());
-    const version = ++authVersion.taobao;
-    activeTaobaoQrSession = null;
-    const page = headlessTbPage;
-    headlessTbPage = null;
-    await page?.close().catch(() => {});
-    await clearSignedOutCookies('taobao', version);
+    await signOut('taobao');
     return {
       state: 'login_required',
       nickname: '未登录',
