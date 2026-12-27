@@ -4,8 +4,8 @@ const { parseProductUrl } = require('./dist/product-url');
 const { scrapeTaobaoProduct } = require('./dist/taobao-product');
 const sessions = require('./dist/sessions');
 
-function taobaoPage(t) {
-  const identity = parseProductUrl('https://item.taobao.com/item.htm?id=123456&skuId=222');
+function taobaoPage(t, link = 'https://item.taobao.com/item.htm?id=123456&skuId=222') {
+  const identity = parseProductUrl(link);
   let fixture;
   t.mock.method(sessions, 'getTaobaoHeadlessContext', async () => ({
     async newPage() {
@@ -16,7 +16,7 @@ function taobaoPage(t) {
         async close() {},
         async route() {},
         async waitForTimeout() {},
-        url: () => identity.canonicalUrl,
+        url: () => fixture.url ?? identity.canonicalUrl,
         async goto() {
           if (!fixture.data) return;
           await capture({
@@ -38,6 +38,55 @@ function taobaoPage(t) {
 }
 
 const unavailable = error => error.getResponse().code === 'TAOBAO_PRICE_UNAVAILABLE';
+
+test('a stock-only entry can use the matching single-SKU page but never another selection', async t => {
+  const collect = taobaoPage(t);
+  const data = {
+    skuCore: { sku2info: { 222: { quantity: '5' } } },
+    componentsVO: { priceVO: { priceText: '123' } },
+  };
+  const dom = { priceTexts: ['135'] };
+  assert.equal((await collect({ data, dom })).finalPrice, 123);
+  const stockOnly = { skuCore: data.skuCore };
+  assert.equal((await collect({ data: stockOnly, dom })).finalPrice, 135);
+  data.skuCore.sku2info[222].quantity = '0';
+  assert.equal((await collect({ data, dom })).inStock, false);
+  for (const url of [
+    'https://item.taobao.com/item.htm?id=123456&skuId=111',
+    'https://item.taobao.com/item.htm?id=999999&skuId=222',
+  ]) await assert.rejects(collect({ data, dom, url }), unavailable);
+  const other = { skuCore: { sku2info: { 111: { quantity: 5 } } } };
+  await assert.rejects(collect({ data: { ...data, ...other }, dom }), unavailable);
+  data.componentsVO.priceVO.skuId = '111';
+  await assert.rejects(collect({ data, dom }), unavailable);
+  delete data.componentsVO.priceVO.skuId;
+  data.skuCore.sku2info[111] = { quantity: 7 };
+  await assert.rejects(collect({ data, dom }), unavailable);
+});
+
+test('an unspecified SKU can use only a complete common price with matching stock and promotions', async t => {
+  const collect = taobaoPage(t, 'https://item.taobao.com/item.htm?id=123456');
+  const sku = { price: { priceText: '159' }, subPrice: { priceText: '129', priceTitle: '券后价' }, quantity: 3 };
+  const data = {
+    skuBase: { skus: [{ skuId: '111' }, { skuId: '222' }] },
+    skuCore: { sku2info: { 111: sku, 222: { ...sku, quantity: 7 } } },
+  };
+  const dom = { spec: '仅适用于 111 的规格', priceTexts: ['99'] };
+  const product = await collect({ data, dom });
+  assert.equal(product.pagePrice, 159);
+  assert.equal(product.finalPrice, 129);
+  assert.equal(product.couponPrice, 129);
+  assert.notEqual(product.spec, dom.spec);
+  const needsSelection = error => error.getResponse().code === 'TAOBAO_SKU_REQUIRED';
+  for (const second of [
+    undefined, { quantity: 7 }, { ...sku, quantity: undefined }, { ...sku, quantity: 0 },
+    { ...sku, price: { priceText: '179' } }, { ...sku, subPrice: { priceText: '129', priceTitle: '会员价' } },
+    { ...sku, subPrice: { priceText: '109', priceTitle: '券后价' } },
+  ]) {
+    data.skuCore.sku2info[222] = second;
+    await assert.rejects(collect({ data, dom }), needsSelection);
+  }
+});
 
 test('a selected SKU cannot inherit the aggregate price from a multi-SKU response or the page', async t => {
   const collect = taobaoPage(t);

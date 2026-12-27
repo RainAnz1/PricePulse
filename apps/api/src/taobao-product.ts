@@ -13,6 +13,7 @@ import type { TaobaoVerification, verificationAccess } from './taobao-verificati
 interface ParsedTaobaoDetail {
   requiresSkuQuote: boolean;
   requiresSelection: boolean;
+  sharedQuote?: boolean;
   title: string;
   imageUrl: string;
   shopName: string;
@@ -36,6 +37,7 @@ const priceRange = /(\d[\d.,]*)\s*元?\s*(?:起|[-~～—–至]\s*[¥￥]?\s*(\
 const paymentPart = /月供|每期|[／/]\s*期|分期付款|定金|尾款/;
 
 type TaobaoPrice = { priceText?: string; priceMoney?: number; priceTitle?: string };
+type TaobaoSku = { price?: TaobaoPrice; subPrice?: TaobaoPrice; quantity?: number | string; quantityText?: string };
 
 function taobaoAmount(price?: TaobaoPrice): number {
   // 这些数字是支付拆分或减免金额，不能用作单件商品的报价。
@@ -52,6 +54,24 @@ function taobaoQuote(primary: TaobaoPrice | undefined, fallback: TaobaoPrice | u
   return amount
     ? { amount, title: primary?.priceTitle }
     : { amount: taobaoAmount(fallback), title: fallback?.priceTitle };
+}
+
+// 无汇总报价时，仅接受所有已知规格都能证实的同一报价。不能挑一个规格作为默认项。
+function commonSkuPrice(ids: Set<string>, entries: Record<string, TaobaoSku>): TaobaoSku | undefined {
+  let common: TaobaoSku | undefined;
+  for (const id of ids) {
+    const sku = entries[id];
+    if (!sku || !taobaoAmount(sku.price) || !/^\d+$/.test(String(sku.quantity))) return;
+    if (sku.subPrice && (!taobaoAmount(sku.subPrice) || !sku.subPrice.priceTitle)) return;
+    if (Object.keys(sku).some(key => !['price', 'subPrice', 'quantity', 'quantityText', 'skuId'].includes(key))) return;
+    const quote = {
+      price: sku.price, subPrice: sku.subPrice, quantityText: sku.quantityText,
+      quantity: Number(sku.quantity) === 0 ? 0 : undefined,
+    };
+    if (common && JSON.stringify(common) !== JSON.stringify(quote)) return;
+    common = quote;
+  }
+  return common;
 }
 
 function subsidyTitle(title: unknown): string | null {
@@ -142,24 +162,15 @@ function parseTaobaoMtopJson(rawText: string, identity: ProductIdentity): Partia
     let couponPrice = 0;
     let subsidyLabel: string | null = null;
 
-    const skuCore = (detailData.skuCore || {}) as {
-      sku2info?: Record<
-        string,
-        {
-          price?: TaobaoPrice;
-          subPrice?: TaobaoPrice;
-          quantity?: number | string;
-          quantityText?: string;
-        }
-      >;
-    };
+    const skuCore = (detailData.skuCore || {}) as { sku2info?: Record<string, TaobaoSku> };
 
     const skuInfoMap = skuCore.sku2info || {};
     const pricedSkuIds = Object.keys(skuInfoMap).filter(id => id !== '0');
     const skuIds = Array.isArray(skuBase.skus)
       ? skuBase.skus.flatMap(sku => sku.skuId && sku.skuId !== '0' ? [String(sku.skuId)] : [])
       : [];
-    const multipleSkus = new Set([...skuIds, ...pricedSkuIds]).size > 1;
+    const knownSkuIds = new Set([...skuIds, ...pricedSkuIds]);
+    const multipleSkus = knownSkuIds.size > 1;
     if (!targetSkuId && multipleSkus) {
       // 部分商品把最低规格价放在 0 号汇总项。各规格有明确价差时，不能拿它当默认报价。
       const offers = new Set<number>();
@@ -170,8 +181,10 @@ function parseTaobaoMtopJson(rawText: string, identity: ProductIdentity): Partia
         if (offers.size > 1) return { requiresSelection: true };
       }
     }
+    const shared = !targetSkuId && multipleSkus && !skuInfoMap['0'] && !componentsVO.priceVO && !detailData.priceSectionData
+      ? commonSkuPrice(knownSkuIds, skuInfoMap) : undefined;
     const targetInfo = targetSkuId ? skuInfoMap[targetSkuId] :
-      skuInfoMap['0'] ?? (!multipleSkus && pricedSkuIds.length === 1 ? skuInfoMap[pricedSkuIds[0]] : undefined);
+      skuInfoMap['0'] ?? shared ?? (!multipleSkus && pricedSkuIds.length === 1 ? skuInfoMap[pricedSkuIds[0]] : undefined);
     if (targetInfo) {
       const mainP = taobaoAmount(targetInfo.price);
       const subP = taobaoAmount(targetInfo.subPrice);
@@ -195,9 +208,11 @@ function parseTaobaoMtopJson(rawText: string, identity: ProductIdentity): Partia
     };
     // 多规格商品即使列出了目标 SKU，也不能把未标明规格的汇总价记到它名下。
     const hasPriceSku = priceVO.skuId != null && String(priceVO.skuId) !== '0';
+    // 唯一的目标规格可能只提供库存，单价另在同一详情页的价格块中。
+    const stockOnly = targetInfo && /^\d+$/.test(String(targetInfo.quantity)) && !targetInfo.price && !targetInfo.subPrice;
     const requiresSkuQuote = Boolean(targetSkuId && (
       multipleSkus ||
-      pricedSkuIds.length ||
+      (pricedSkuIds.length && !stockOnly) ||
       hasPriceSku ||
       (skuIds.length && !skuIds.includes(targetSkuId))
     ));
@@ -220,6 +235,7 @@ function parseTaobaoMtopJson(rawText: string, identity: ProductIdentity): Partia
 
     return {
       requiresSkuQuote,
+      sharedQuote: Boolean(shared),
       requiresSelection: !targetSkuId && multipleSkus && !pagePrice,
       subsidyLabel,
       inStock: targetInfo?.quantity === 0 || targetInfo?.quantity === '0' ? false : undefined,
@@ -428,14 +444,17 @@ export async function scrapeTaobaoProduct(
       const details = mtopPayloads.map(raw => parseTaobaoMtopJson(raw, identity));
       if (details.some(detail => detail?.requiresSelection)) throw collectionError('TAOBAO_SKU_REQUIRED');
       const requiresSkuQuote = details.some(detail => detail?.requiresSkuQuote);
+      const usingSharedQuote = details.some(detail => detail?.sharedQuote);
       const canUsePage = matchesTaobaoSelection(page.url(), identity);
       for (const parsed of details) {
         if (parsed) {
-          if (!parsed.requiresSkuQuote && (requiresSkuQuote || !canUsePage)) continue;
-          if (parsed.inStock === false) {
+          // 目标规格的库存和报价可能分别来自两次响应。
+          if (parsed.inStock === false && (canUsePage || parsed.requiresSkuQuote)) {
             inStock = false;
             stockText = '无货';
           }
+          if (!parsed.requiresSkuQuote && (requiresSkuQuote || !canUsePage)) continue;
+          if (usingSharedQuote && !parsed.sharedQuote) continue;
           if (parsed.requiresSkuQuote && !parsed.pagePrice) continue;
           if (parsed.title && !title) title = parsed.title;
           if (parsed.imageUrl && !imageUrl) imageUrl = parsed.imageUrl;
@@ -452,7 +471,7 @@ export async function scrapeTaobaoProduct(
       }
 
       // 2. 从渲染后的 DOM 提取标题、主图、店铺名、已选 SKU 规格与价格（兼容 2025/2026 淘宝天猫新版 SSR/ICE 详情页）
-      if (canUsePage && !isTaobaoLoginPage(page.url()) && (!requiresSkuQuote || pagePrice > 0)) {
+      if (canUsePage && !usingSharedQuote && !isTaobaoLoginPage(page.url()) && (!requiresSkuQuote || pagePrice > 0)) {
         const domInfo = await page
           .evaluate(() => {
             const clean = (s?: string | null) => (s || '').replace(/\s+/g, ' ').trim();
