@@ -1205,7 +1205,6 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
           updatedAt: saved.updatedAt,
           lastKeepAliveAt: saved.lastKeepAliveAt,
           cookieCount: Object.keys(saved.cookies).length,
-          storagePath: getTaobaoSessionFilePath(),
           message: `淘宝登录成功（账号：${saved.nick}）`,
         };
       }
@@ -1307,7 +1306,10 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
     if (!['click', 'drag', 'type', 'key', 'scroll', 'reload'].includes(body?.type)) {
       throw new BadRequestException('不支持的浏览器操作');
     }
-    const page = await this.getOrCreateRemotePage(platform, { keepCurrent: true });
+    // A stale text or keyboard action must never open a new page and type into it.
+    const page = body.type === 'reload'
+      ? await this.getOrCreateRemotePage(platform, { keepCurrent: true })
+      : this.getPointerPage(platform);
     if (!platformUrl(page.url(), platform)) throw new BadRequestException('平台登录页尚未就绪');
     if (this.remoteBrowser.isDragging(platform, page)) {
       throw new BadRequestException('请先松开鼠标再继续操作');
@@ -1361,7 +1363,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
 
       }
     } catch {
-      // ignore single interaction error and still return updated frame
+      throw new BadRequestException('登录页操作未完成，请确认当前画面后重试');
     }
 
     await page.waitForTimeout(320).catch(() => {});
@@ -1373,6 +1375,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
    * 在共享无头浏览器上下文中加载京东登录页并获取二维码，确保 QRCodeKey / wlfstk_smdl 与浏览器指纹 (eid/fp/3AB9D23F7A4B3C9B) 完全绑定
    */
   @Post('jd/qrcode/start')
+  @Header('Cache-Control', 'no-store')
   async startJdQrCode(@Req() req: Request) {
     validateOrigin(req);
     // 刷新时立即作废旧码。下一次刷新或退出后，本次请求不能再发布二维码。
@@ -1480,14 +1483,8 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
     return {
       state: 'qr_ready',
       qrImage,
-      token,
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(activeJdQrSession.expiresAt).toISOString(),
-      protocol: {
-        showUrl,
-        checkUrl: `${JD_QR_CHECK_URL}?appid=133&token=${token}`,
-        validateUrl: JD_QR_VALIDATE_URL,
-      },
       message: '请打开手机京东 App 扫描下方二维码登录',
     };
   }
@@ -1944,7 +1941,6 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
       keepAliveCount: session?.keepAliveCount ?? 0,
       cookieCount: session ? Object.keys(session.cookies).length : 0,
       mobileLoginReady: hasJdMobileAuth(session?.cookies),
-      storagePath: session ? getJdSessionFilePath() : undefined,
       message,
     };
   }
@@ -1990,6 +1986,7 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
    * 7. 获取淘宝网页内扫码登录二维码
    */
   @Post('taobao/qrcode/start')
+  @Header('Cache-Control', 'no-store')
   async startTaobaoQrCode(@Req() req: Request) {
     validateOrigin(req);
     if (this.pendingTaobaoQrStart) {
@@ -2287,13 +2284,11 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
         state: 'logged_in',
         nickname: saved.nick,
         pin: saved.uid || saved.nick,
-        mobile: saved.mobile,
         source: saved.source || 'qrcode',
         updatedAt: saved.updatedAt,
         lastKeepAliveAt: saved.lastKeepAliveAt || saved.updatedAt,
         keepAliveCount: saved.keepAliveCount ?? 0,
         cookieCount: Object.keys(saved.cookies).length,
-        storagePath: getTaobaoSessionFilePath(),
         message: `已在服务端保存淘宝账号 ${saved.nick} 的登录凭据。本次只检查本地记录，未向淘宝验证登录是否有效。`,
       };
     }
@@ -2328,7 +2323,6 @@ export class SessionsController implements OnModuleInit, OnModuleDestroy {
       lastKeepAliveAt: res.session.lastKeepAliveAt,
       keepAliveCount: res.session.keepAliveCount,
       cookieCount: Object.keys(res.session.cookies).length,
-      storagePath: getTaobaoSessionFilePath(),
       message: res.message,
     };
   }

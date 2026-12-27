@@ -221,6 +221,8 @@ PricePulse/
 <summary><strong>1. 为什么需要登录京东或淘宝账号？</strong></summary>
 
 部分商品详情、会员价、店铺优惠券及国补资格在未登录状态下不可见或容易触发风控。登录后仅在你的自有设备上通过本地 Cookie 发起常规采集，不会上传到任何第三方服务。
+
+自行对接时，京东扫码入口返回二维码图片和有效时间，轮询请使用 `GET /api/sessions/jd/qrcode/status`。京东扫码响应不再提供 `token` 或 `protocol`，账号状态响应不再回传服务器文件路径 `storagePath` 或淘宝手机号字段 `mobile`。
 </details>
 
 <details>

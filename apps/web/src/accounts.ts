@@ -187,15 +187,23 @@ export function usePlatformAccount(platform: Platform, visible: boolean) {
     };
   }, [platform]);
 
-  // A response from a previous QR code must never close a newly opened login panel.
-  const polling = visible && expanded && !busy && method === 'qrcode' && qr && pollingStates.includes(qr.state);
+  // The status request completes login on the server, even after switching pages.
+  const polling = expanded && !busy && method === 'qrcode' && qr && pollingStates.includes(qr.state);
   useEffect(() => {
     if (!polling) return;
     const controller = new AbortController();
+    // Both platforms issue two-minute codes. Let a pending confirmation finish.
+    const deadline = Date.now() + 120_000;
     let pending = false;
     let failures = 0;
     const timer = window.setInterval(async () => {
       if (pending || request.current) return;
+      if (Date.now() >= deadline) {
+        window.clearInterval(timer);
+        setQr(null);
+        setMessage('扫码等待已超时。若已在手机上确认，请先检查账号状态，否则请重新获取二维码。');
+        return;
+      }
       pending = true;
       try {
         const data = await accountRequest(platform, 'qrcode/status', controller.signal);

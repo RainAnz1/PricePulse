@@ -47,6 +47,7 @@ export function RemoteBrowserViewport({
   const pointerRef = useRef<RemotePointerInteraction | null>(null);
   const lastPointerEndRef = useRef(0);
   const actionBusyRef = useRef(false);
+  const actionVersion = useRef(0);
   const frameBusyRef = useRef(false);
   const lifetime = useRef<AbortController | null>(null);
   const frameIdRef = useRef<number | undefined>(undefined);
@@ -55,6 +56,7 @@ export function RemoteBrowserViewport({
 
   const vw = frame?.viewport?.width || 1280;
   const vh = frame?.viewport?.height || 800;
+  const frameReady = Boolean(frame?.screenshot && !frameError);
 
   useEffect(() => {
     if (initialFrame?.screenshot) {
@@ -75,6 +77,7 @@ export function RemoteBrowserViewport({
     if (!controller || pointerRef.current || actionBusyRef.current) return;
     setLoading(true);
     actionBusyRef.current = true;
+    actionVersion.current++;
     try {
       const res = await fetch(verificationToken ? `${base}/frame` : `${base}/start`, verificationToken ? {
         headers: verificationHeaders(verificationToken),
@@ -128,13 +131,16 @@ export function RemoteBrowserViewport({
       if (actionBusyRef.current || frameBusyRef.current || now - lastPoll < interval) return;
       lastPoll = now;
       frameBusyRef.current = true;
+      // A poll may finish after a newer action has already returned its frame.
+      const version = actionVersion.current;
+      const stale = () => controller.signal.aborted || version !== actionVersion.current;
       try {
         const after = frameIdRef.current === undefined ? '' : `?after=${frameIdRef.current}`;
         const res = await fetch(`${base}/frame${after}`, {
           headers: verificationToken ? verificationHeaders(verificationToken) : undefined,
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
         });
-        if (controller.signal.aborted) return;
+        if (stale()) return;
         if (verificationToken && [403, 410].includes(res.status)) {
           window.clearInterval(timer);
           setFrame(null);
@@ -142,7 +148,7 @@ export function RemoteBrowserViewport({
           return;
         }
         const data = await readFrame(res);
-        if (controller.signal.aborted) return;
+        if (stale()) return;
         if (data.state === 'unchanged') {
           setFrameError(undefined);
           return;
@@ -156,16 +162,14 @@ export function RemoteBrowserViewport({
           onLoggedIn(data);
           return;
         }
-        if (!actionBusyRef.current) {
-          setFrameError(data.screenshot ? undefined : data.message);
-          if (data.screenshot) {
-            frameIdRef.current = data.frameId;
-            setFrame(data);
-          }
+        setFrameError(data.screenshot ? undefined : data.message || '暂时无法获取实时画面');
+        if (data.screenshot) {
+          frameIdRef.current = data.frameId;
+          setFrame(data);
         }
       } catch (error) {
         // Retain the last frame while the connection recovers.
-        if (!actionBusyRef.current && !controller.signal.aborted) {
+        if (!stale()) {
           setFrameError(error instanceof Error ? error.message : '暂时无法获取实时画面');
         }
       } finally {
@@ -187,12 +191,13 @@ export function RemoteBrowserViewport({
 
   async function sendRemoteAction(payload: Record<string, unknown>) {
     const controller = lifetime.current;
-    if (!controller || actionBusyRef.current) return;
+    if (!controller || actionBusyRef.current || (!frameReady && payload.type !== 'reload')) return;
     if (pointerRef.current) {
       onMessage('上一次点击还在同步，请稍后再试');
       return;
     }
     actionBusyRef.current = true;
+    actionVersion.current++;
     setLoading(true);
     try {
       const res = await fetch(`/api/sessions/${platform}/remote/action`, {
@@ -208,7 +213,7 @@ export function RemoteBrowserViewport({
         onLoggedIn(data);
         return;
       }
-      setFrameError(data.screenshot ? undefined : data.message);
+      setFrameError(data.screenshot ? undefined : data.message || '暂时无法获取实时画面');
       if (data.screenshot) setFrame(data);
     } catch (error) {
       if (!controller.signal.aborted) setFrameError(error instanceof Error ? error.message : '实时操作失败，请重试');
@@ -275,7 +280,7 @@ export function RemoteBrowserViewport({
   }
 
   function handlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    if (!frame?.screenshot || frameError || actionBusyRef.current || pointerRef.current || !e.isPrimary || e.button !== 0) return;
+    if (!frameReady || actionBusyRef.current || pointerRef.current || !e.isPrimary || e.button !== 0) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     const id = browserInteractionId();
@@ -322,14 +327,14 @@ export function RemoteBrowserViewport({
     <div className="remote-browser-box">
       <div className="remote-browser-toolbar">
         <div className="remote-url-pill" title={frame?.url || ''}>
-          <span className={frame?.screenshot && !frameError ? 'remote-live-dot' : 'apple-dot gray'} />
+          <span className={frameReady ? 'remote-live-dot' : 'apple-dot gray'} />
           <span className="sf-mono">{frame?.url || (frameError && !loading ? '实时画面暂不可用' : '正在连接云端浏览器画面…')}</span>
         </div>
         {!verificationToken && <div className="remote-tool-btns">
           <button
             type="button"
             className="apple-btn-secondary sm"
-            disabled={loading}
+            disabled={loading || !frameReady}
             onClick={() => void sendRemoteAction({ type: 'scroll', deltaY: -260 })}
           >
             上滚
@@ -337,7 +342,7 @@ export function RemoteBrowserViewport({
           <button
             type="button"
             className="apple-btn-secondary sm"
-            disabled={loading}
+            disabled={loading || !frameReady}
             onClick={() => void sendRemoteAction({ type: 'scroll', deltaY: 260 })}
           >
             下滚
@@ -370,13 +375,13 @@ export function RemoteBrowserViewport({
           aria-label="要填入登录页的文字"
           placeholder="先点击画面中的输入框，再输入文字"
         />
-        <button type="submit" className="apple-btn-primary sm" disabled={loading || !textInput}>
+        <button type="submit" className="apple-btn-primary sm" disabled={loading || !frameReady || !textInput}>
           填入文字
         </button>
         <button
           type="button"
           className="apple-btn-secondary sm"
-          disabled={loading}
+          disabled={loading || !frameReady}
           onClick={() => void sendRemoteAction({ type: 'key', key: 'Backspace' })}
         >
           退格
@@ -384,7 +389,7 @@ export function RemoteBrowserViewport({
         <button
           type="button"
           className="apple-btn-secondary sm"
-          disabled={loading}
+          disabled={loading || !frameReady}
           onClick={() => void sendRemoteAction({ type: 'key', key: 'Enter' })}
         >
           回车
