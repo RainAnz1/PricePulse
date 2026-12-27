@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { mkdtempSync, rmSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
@@ -55,8 +55,72 @@ function watchlist(t) {
   const prices = t.mock.method(feishu, 'notifyPriceDropToFeishu', async () => ({ ok: true }));
   const delists = t.mock.method(feishu, 'notifyDelistToFeishu', async () => ({ ok: true }));
   controller.onModuleInit();
-  return { controller, tick, setMinute, visited, quote, network, prices, delists };
+  return { controller, tick, setMinute, visited, quote, network, prices, delists, root };
 }
+
+test('main-format records keep all 180 samples, older extrema, settings and pending JD cooldown', async t => {
+  const { controller, root, setMinute, visited } = watchlist(t);
+  const dir = join(root, 'PriceDrop', 'data');
+  const file = join(dir, 'products.json');
+  mkdirSync(dir, { recursive: true });
+  const at = hours => new Date(Date.now() + hours * 3600000).toISOString();
+  const history = Array.from({ length: 180 }, (_, index) => ({
+    timestamp: at(index - 180), pagePrice: 159, finalPrice: index === 179 ? null : 119,
+    inStock: true, note: '自动巡检采集', couponPrice: null, subsidyPrice: null,
+  }));
+  const product = {
+    key: 'jd:12345678:12345678', id: '12345678', platform: 'jd', skuId: '12345678', canonicalUrl: jd,
+    title: '已监控商品', shopName: '原店铺', spec: '原规格', imageUrl: '', historySource: 'observed',
+    inStock: true, pagePrice: 159, finalPrice: null, previousFinalPrice: 119, lastDropAmount: 0,
+    initialPrice: 149, allTimeLow: 89, allTimeLowAt: at(-220), allTimeHigh: 229,
+    priceHistory: history, createdAt: at(-240), updatedAt: at(-1), lastAutomaticCollectionAt: at(-1),
+    extension: { note: 'keep unknown fields' },
+  };
+  const pending = {
+    key: 'jd:23456789:23456789', id: '23456789', platform: 'jd', skuId: '23456789',
+    canonicalUrl: 'https://item.jd.com/23456789.html', title: '等待采集', historySource: 'observed',
+    inStock: false, pagePrice: 0, finalPrice: null, previousFinalPrice: null, lastDropAmount: 0,
+    initialPrice: null, allTimeLow: null, allTimeLowAt: null, allTimeHigh: null,
+    priceHistory: [], createdAt: at(0), updatedAt: at(0),
+  };
+  const original = JSON.stringify([product, pending], null, 2);
+  writeFileSync(file, original);
+  assert.deepEqual(controller.list().products, [product, pending]);
+  setMinute(5);
+  await controller.refreshOne(pending.key, req);
+  assert.equal(readFileSync(file, 'utf8'), original);
+  assert.deepEqual(visited, []);
+
+  controller.setPreferences(product.key, { intervalHours: 6, onlyNewLow: true }, req);
+  await controller.refreshOne(product.key, req);
+  const [saved, waiting] = new ProductsController().list().products;
+  assert.equal(saved.priceHistory.length, 181);
+  assert.deepEqual(saved.priceHistory.slice(0, 180), history);
+  for (const field of ['key', 'createdAt', 'allTimeLow', 'allTimeLowAt', 'allTimeHigh', 'initialPrice', 'extension']) {
+    assert.deepEqual(saved[field], product[field]);
+  }
+  assert.equal(saved.intervalHours, 6);
+  assert.equal(saved.onlyNewLow, true);
+  assert.deepEqual(waiting, pending);
+});
+
+test('a blocked migration backup or a damaged store never permits a destructive overwrite', t => {
+  const { controller, root } = watchlist(t);
+  const dir = join(root, 'PriceDrop', 'data');
+  const file = join(dir, 'products.json');
+  mkdirSync(dir, { recursive: true });
+  const original = JSON.stringify([{ key: 'jd:12345678:12345678', priceHistory: [], historySource: 'realtime' }]);
+  writeFileSync(file, original);
+  const { revision } = controller.list();
+  const backup = join(dir, `products.before-upgrade-${revision}.json`);
+  writeFileSync(backup, 'pre-existing file');
+  assert.throws(() => controller.remove('jd:12345678:12345678', req), { status: 503 });
+  assert.equal(readFileSync(file, 'utf8'), original);
+  assert.equal(readFileSync(backup, 'utf8'), 'pre-existing file');
+  writeFileSync(file, '[{"key":');
+  assert.throws(() => controller.importLinks({ text: jd, confirm: true }, req), { status: 503 });
+  assert.equal(readFileSync(file, 'utf8'), '[{"key":');
+});
 
 test('import previews locally, keeps distinct SKUs and samples only one pending item per minute', async t => {
   const { controller, tick, visited, network } = watchlist(t);

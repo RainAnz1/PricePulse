@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { test } = require('node:test');
@@ -65,14 +65,15 @@ test('saved price histories remove legacy simulations and rebuild stats from the
   const dir = join(root, 'PriceDrop', 'data');
   const file = join(dir, 'products.json');
   mkdirSync(dir, { recursive: true });
-  writeFileSync(file, JSON.stringify([
+  const original = '\uFEFF' + JSON.stringify([
     legacy,
     { ...legacy, key: 'jd:123456:123456', priceHistory: mocks },
     {
       ...legacy, key: 'jd:223456:223456', platform: 'jd', historySource: 'realtime',
       priceHistory: [points(latest.timestamp, 3698, 3698, '首次添加采集')],
     },
-  ]));
+  ]);
+  writeFileSync(file, original);
   const controller = new ProductsController();
 
   const [product, empty, baseOnly] = controller.list().products;
@@ -90,6 +91,16 @@ test('saved price histories remove legacy simulations and rebuild stats from the
   assert.equal(baseOnly.finalPrice, null);
   assert.equal(baseOnly.priceHistory[0].finalPrice, null);
   assert.equal(baseOnly.allTimeLow, null);
+  const req = { get: () => undefined };
+  controller.importLinks({ text: 'https://item.jd.com/123456.html' }, req);
+  assert.equal(readFileSync(file, 'utf8'), original);
+  assert.deepEqual(readdirSync(dir), ['products.json']);
+  controller.setPreferences(product.key, { intervalHours: 3, onlyNewLow: false }, req);
+  const backups = () => readdirSync(dir).filter(name => name.startsWith('products.before-upgrade-'));
+  assert.equal(backups().length, 1);
+  assert.equal(readFileSync(join(dir, backups()[0]), 'utf8'), original);
+  controller.setMonitoring(product.key, { paused: true }, req);
+  assert.equal(backups().length, 1);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), controller.list().products);
 });
 

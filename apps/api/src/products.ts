@@ -17,7 +17,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Request } from 'express';
 import { notifyDelistToFeishu, notifyPriceDropToFeishu } from './feishu';
@@ -204,14 +204,19 @@ function normalizePriceHistory(product: MonitoredProduct): MonitoredProduct {
   };
 }
 
-function readProductStore(): { products: MonitoredProduct[]; migrated: boolean } {
+// Keep the original only for snapshots that actually need migration. Listing and
+// import previews never rewrite the data file. Mutations save the same array.
+const migrationSources = new WeakMap<MonitoredProduct[], Buffer>();
+
+export function loadMonitoredProducts(): MonitoredProduct[] {
   const filePath = getProductsStorePath();
   let parsed: MonitoredProduct[];
+  let raw: Buffer;
   try {
-    const raw = readFileSync(filePath, 'utf-8');
-    parsed = JSON.parse(raw) as MonitoredProduct[];
+    raw = readFileSync(filePath);
+    parsed = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, '')) as MonitoredProduct[];
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { products: [], migrated: false };
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw new ServiceUnavailableException('无法读取商品数据，请检查 products.json 内容和文件权限');
   }
   if (!Array.isArray(parsed) || parsed.some(product =>
@@ -222,18 +227,27 @@ function readProductStore(): { products: MonitoredProduct[]; migrated: boolean }
 
   const products = parsed.map(normalizePriceHistory);
   if (products.some((product, index) => product !== parsed[index])) {
-    try {
-      saveMonitoredProducts(products);
-      return { products, migrated: true };
-    } catch {
-      productLogger.warn('旧价格历史已过滤，暂时无法写回商品数据文件');
-    }
+    migrationSources.set(products, raw);
   }
-  return { products, migrated: false };
+  return products;
 }
 
-export function loadMonitoredProducts(): MonitoredProduct[] {
-  return readProductStore().products;
+function backUpProductHistory(filePath: string, original: Buffer) {
+  try {
+    const backup = join(getDataRoot(), 'PriceDrop', 'data', `products.before-upgrade-${getProductsRevision()}.json`);
+    if (!readFileSync(filePath).equals(original)) {
+      throw new ConflictException('商品数据已在其他位置变更，请重新同步列表');
+    }
+    try {
+      writeFileSync(backup, original, { flag: 'wx', mode: 0o600, flush: true });
+    } catch (error) {
+      // A previous attempt may have saved the backup but failed to replace products.json.
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !readFileSync(backup).equals(original)) throw error;
+    }
+  } catch (error) {
+    if (error instanceof ConflictException) throw error;
+    throw new ServiceUnavailableException('无法备份升级前的商品记录，已停止写入。请检查数据目录权限和可用空间');
+  }
 }
 
 function findProduct(products: MonitoredProduct[], id: string): MonitoredProduct | undefined {
@@ -258,8 +272,12 @@ const recentChanges: { before: string; key: string }[] = [];
 let latestRevision: string | undefined;
 
 export function saveMonitoredProducts(products: MonitoredProduct[], changedKey?: string): MonitoredProduct[] {
-  const before = changedKey ? getProductsRevision() : undefined;
-  writeLocalJson(getProductsStorePath(), products, { compact: true });
+  const filePath = getProductsStorePath();
+  const original = migrationSources.get(products);
+  if (original) backUpProductHistory(filePath, original);
+  const before = changedKey && !original ? getProductsRevision() : undefined;
+  writeLocalJson(filePath, products, { compact: true });
+  migrationSources.delete(products);
   idleSchedule = undefined;
   if (before === undefined || before !== latestRevision) recentChanges.length = 0;
   latestRevision = undefined;
@@ -374,7 +392,8 @@ export async function scrapeAndUpsertProduct(
       checkCollectionTarget(identity, existing);
       if (!existing) {
         const product = pendingProduct(identity, key, firstJdRetryDelay);
-        saveMonitoredProducts([product, ...products], key);
+        products.unshift(product);
+        saveMonitoredProducts(products, key);
         return { product, isNew: true, priceDropped: false, feishuPushed: false };
       }
       if (existing.priceHistory.length === 0) {
@@ -585,6 +604,7 @@ async function scrapeAndSaveProduct(
   const shouldAlert = targetPrice == null ? notifyDrop : targetReached && (!existing?.targetReached || retryVersion !== undefined);
 
   const updatedProduct: MonitoredProduct = {
+    ...existing,
     key,
     platform: identity.platform,
     platformLabel: identity.platform === 'jd' ? '京东' : '淘宝 / 天猫',
@@ -615,18 +635,16 @@ async function scrapeAndSaveProduct(
     initialPrice: existing?.initialPrice ?? (scraped.inStock ? finalPrice : null),
     previousFinalPrice,
     lastDropAmount,
-    ...(existing?.monitoringVersion ? { monitoringVersion: existing.monitoringVersion } : {}),
-    ...(existing?.intervalHours ? { intervalHours: existing.intervalHours } : {}),
-    ...(existing?.onlyNewLow !== undefined ? { onlyNewLow: existing.onlyNewLow } : {}),
     ...(targetPrice != null ? { targetPrice, targetReached } : {}),
-    ...(existing?.targetVersion ? { targetVersion: existing.targetVersion } : {}),
-    ...(pendingRetry !== undefined && retryVersion === undefined ? { targetRetryVersion: pendingRetry } : {}),
     historySource: 'observed',
     priceHistory,
     createdAt: existing?.createdAt || nowIso,
     updatedAt: nowIso,
-    ...(existing?.lastAutomaticCollectionAt ? { lastAutomaticCollectionAt: existing.lastAutomaticCollectionAt } : {}),
   };
+  delete updatedProduct.firstCheckAt;
+  delete updatedProduct.awaitingRefresh;
+  delete updatedProduct.lastCollectionError;
+  if (pendingRetry === undefined || retryVersion !== undefined) delete updatedProduct.targetRetryVersion;
 
   if (existingIdx >= 0) {
     products[existingIdx] = updatedProduct;
@@ -773,8 +791,7 @@ export class ProductsController implements OnModuleInit, OnModuleDestroy {
     // Avoid loading and sending every SKU's history on an unchanged dashboard refresh.
     const revision = getProductsRevision();
     if (since === revision) return { revision, unchanged: true };
-    const { products, migrated } = readProductStore();
-    if (migrated) return { revision: getProductsRevision(), products };
+    const products = loadMonitoredProducts();
     if (delta === '1' && since && latestRevision === revision) {
       const start = recentChanges.findIndex(entry => entry.before === since);
       if (start !== -1) {
@@ -815,7 +832,10 @@ export class ProductsController implements OnModuleInit, OnModuleDestroy {
 
     // Recheck the current list on confirmation. No page opens or price requests during import.
     const added = rows.flatMap(row => row.status === 'ready' ? [pendingProduct(row.identity, row.key)] : []);
-    if (added.length) saveMonitoredProducts([...added, ...products]);
+    if (added.length) {
+      products.unshift(...added);
+      saveMonitoredProducts(products);
+    }
     return { rows, added: added.length };
   }
 
@@ -1011,9 +1031,9 @@ export class ProductsController implements OnModuleInit, OnModuleDestroy {
     validateOrigin(req);
     const products = loadMonitoredProducts();
     const target = requireProduct(products, id, expectedCreatedAt);
-    const filtered = products.filter(product => product !== target);
-    saveMonitoredProducts(filtered, target.key);
+    products.splice(products.indexOf(target), 1);
+    saveMonitoredProducts(products, target.key);
     if (compact === '1') return { ok: true, removedKey: target.key };
-    return { ok: true, products: filtered, message: '已移除该监控商品' };
+    return { ok: true, products, message: '已移除该监控商品' };
   }
 }
