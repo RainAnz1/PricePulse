@@ -10,22 +10,11 @@ export type WatchlistImportRow =
 // 批量导入只接受能在本地确定商品和规格的详情页，不展开短链，也不保留分享文案。
 function parseDetail(link: string): ProductIdentity {
   const identity = parseProductUrl(link);
-  const url = new URL(link.replace(/&amp;/gi, '&'));
-  const jd = identity.platform === 'jd';
-  const pathId = jd
-    ? url.pathname.match(/^\/(?:product\/)?(\d+)\.html$/i)?.[1]
-    : url.pathname.match(/^\/(?:i|item\/)(\d+)\.htm$/i)?.[1];
-  const detailPath = jd
-    ? /^\/(?:item\/view|ware\/view\.action)$/i
-    : /^\/(?:item\.htm|awp\/core\/detail\.htm|detail\/index\.html)$/i;
-  if (!pathId && !detailPath.test(url.pathname)) {
+  const detailPath = identity.platform === 'jd'
+    ? /^\/(?:(?:product\/)?\d+\.html|item\/view|ware\/view\.action)$/i
+    : /^\/(?:(?:i|item\/)\d+\.htm|item\.htm|awp\/core\/detail\.htm|detail\/index\.html)$/i;
+  if (!detailPath.test(new URL(link).pathname)) {
     throw new BadRequestException('请复制商品详情页链接');
-  }
-
-  const idParam = jd ? /^(?:id|wareId|sku|sku_?id)$/i : /^(?:id|itemId)$/i;
-  if ((pathId && pathId !== identity.id) ||
-      [...url.searchParams].some(([name, value]) => idParam.test(name) && value !== identity.id)) {
-    throw new BadRequestException('链接中有不一致的商品或规格编号，请重新复制');
   }
   return identity;
 }

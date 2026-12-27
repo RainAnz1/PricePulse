@@ -30,7 +30,7 @@ export function closeProductPageOnTimeout(page: Page, signal: AbortSignal): () =
 }
 
 // 金额只有一个捕获组。拒绝掩码、价格区间、百分比及被截断的千分位或小数。
-export const priceAmount = String.raw`((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2}0*)?)(?![\d.,?？*…\uE000-\uF8FF]|\s*(?:[%％]|折(?!后价)|[-~～—至]\s*[¥￥]?\s*\d))`;
+export const priceAmount = String.raw`((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2}0*)?)(?![\d.,?？*…\uE000-\uF8FF]|\s*(?:[%％]|折(?!后价)|(?:元\s*)?(?:起|[／/]\s*期|[-~～—–至]\s*[¥￥]?\s*\d)))`;
 const priceLabel = String.raw`(?:[\p{Script=Han}A-Za-z]*价(?:格)?)`;
 const singlePrice = new RegExp(String.raw`^(?:${priceLabel}\s*[:：]?\s*)?[¥￥]?\s*${priceAmount}\s*元?\s*${priceLabel}?$`, 'u');
 
@@ -79,8 +79,8 @@ export function evaluateCouponsAndSubsidy(params: {
   } = params;
   const coupons = new Set(observedCoupons);
   // 促销文案只用于展示。即使金额达到门槛，也不能据此推断当前账号已领券或可叠加。
-  const promoText = htmlText
-    .replace(/[^\n。；;]*(?:白条|分期|以旧换新|换新补贴|银行卡|支付立减|满\s*[2-9]\s*件)[^\n。；;]*/g, ' ');
+  const promoText = htmlText.replace(/[^\n。；;]+/g, line =>
+    /白条|分期|以旧换新|换新补贴|银行卡|支付立减|满\s*[2-9]\s*件/.test(line) ? ' ' : line);
   for (const match of promoText.matchAll(fullCut)) {
     const threshold = parseCleanNumericPrice(match[1]);
     const discount = parseCleanNumericPrice(match[2]);

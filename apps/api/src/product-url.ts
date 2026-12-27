@@ -21,6 +21,21 @@ function cleanExtractedTitle(raw?: string): string | undefined {
 
 class InvalidSkuException extends BadRequestException {}
 
+// 路径、参数别名和重复参数必须指向同一个编号。淘宝的商品和规格分开核对。
+function readIdentifier(url: URL, names: RegExp, pathId?: string): string | null {
+  const ids = new Set<string>();
+  if (pathId !== undefined) ids.add(pathId);
+  for (const [name, value] of url.searchParams) {
+    if (names.test(name)) ids.add(value);
+  }
+  if (!ids.size) return null;
+  const [id] = ids;
+  if (ids.size !== 1 || !/^[1-9]\d*$/.test(id)) {
+    throw new InvalidSkuException('商品编号或商品规格无效或不一致，请选好规格后重新复制链接');
+  }
+  return id;
+}
+
 function parseHttpUrl(input?: string): URL {
   if (typeof input !== 'string' || !input || input.length > 4096) throw new BadRequestException('请输入有效的商品链接');
   let url: URL;
@@ -57,12 +72,9 @@ export function parseProductUrl(input?: string, hintTitle?: string): ProductIden
   }
 
   if (jd || mobileJd) {
-    const id =
-      url.pathname.match(/\/(\d+)\.html$/i)?.[1] ||
-      url.searchParams.get('sku') ||
-      url.searchParams.get('wareId') ||
-      url.searchParams.get('id');
-    if (!id || !/^[1-9]\d*$/.test(id)) throw new BadRequestException('无法识别京东商品 SKU ID');
+    const pathId = url.pathname.match(/\/(\d+)\.html$/i)?.[1];
+    const id = readIdentifier(url, /^(?:id|wareId|sku|sku_?id)$/i, pathId);
+    if (!id) throw new BadRequestException('无法识别京东商品 SKU ID');
     return {
       platform: 'jd',
       id,
@@ -72,23 +84,10 @@ export function parseProductUrl(input?: string, hintTitle?: string): ProductIden
     };
   }
 
-  const id =
-    url.searchParams.get('id') ||
-    url.searchParams.get('itemId') ||
-    url.pathname.match(/\/i(\d+)\.htm/i)?.[1] ||
-    url.pathname.match(/\/item\/(\d+)\.htm/i)?.[1];
-  if (!id || !/^[1-9]\d*$/.test(id)) {
-    throw new BadRequestException('无法识别淘宝或天猫商品 ID');
-  }
-
-  let skuId: string | null = null;
-  for (const [name, value] of url.searchParams) {
-    if (!/^sku_?id$/i.test(name)) continue;
-    if (!/^[1-9]\d*$/.test(value) || (skuId !== null && skuId !== value)) {
-      throw new InvalidSkuException('链接中的商品规格无效或不一致，请选好规格后重新复制链接');
-    }
-    skuId = value;
-  }
+  const pathId = url.pathname.match(/\/(?:i|item\/)(\d+)\.htm/i)?.[1];
+  const id = readIdentifier(url, /^(?:id|itemId)$/i, pathId);
+  const skuId = readIdentifier(url, /^sku_?id$/i);
+  if (!id) throw new BadRequestException('无法识别淘宝或天猫商品 ID');
 
   const canonical = new URL(`https://${isTmall ? 'detail.tmall.com' : 'item.taobao.com'}/item.htm?id=${id}`);
   if (skuId) canonical.searchParams.set('skuId', skuId);
@@ -179,7 +178,7 @@ export async function resolveAndParseProductUrl(rawInput?: string): Promise<Prod
         html.match(/hrl\s*=\s*['"](https?:\/\/[^'"]+)['"]/i) ||
         html.match(/var\s+url\s*=\s*['"](https?:\/\/[^'"]+)['"]/i) ||
         html.match(/location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i) ||
-        html.match(/https?:\/\/item\.(?:m\.)?jd\.com\/(?:product\/)?\d+\.html/i) ||
+        html.match(/https?:\/\/item\.(?:m\.)?jd\.com\/(?:product\/)?\d+\.html(?:\?[^"'\s<>]*)?/i) ||
         html.match(/https?:\/\/(?:detail\.tmall\.com|item\.taobao\.com)\/item\.htm\?[^"'\s<>]+/i) ||
         html.match(/https?:\/\/a\.m\.taobao\.com\/i\d+\.htm[^"'\s<>]*/i);
       if (hrlMatch) {

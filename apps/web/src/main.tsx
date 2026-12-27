@@ -823,14 +823,18 @@ function searchWatchlist(products: MonitoredProduct[], input: string) {
       return [];
     }
     const { hostname, pathname, searchParams } = parsed;
+    const readId = (pathId: string | undefined, names: string[]) => {
+      const ids = names.flatMap(name => searchParams.getAll(name));
+      if (pathId) ids.push(pathId);
+      return ids.length && ids.every(id => id === ids[0] && /^[1-9]\d*$/.test(id)) ? ids[0] : null;
+    };
     if (['item.jd.com', 'item.m.jd.com', 'wqitem.jd.com'].includes(hostname)) {
-      const id = pathname.match(/\/(\d+)\.html$/)?.[1] || searchParams.get('sku') ||
-        searchParams.get('wareid') || searchParams.get('id');
+      const id = readId(pathname.match(/\/(\d+)\.html$/)?.[1], ['sku', 'skuid', 'sku_id', 'wareid', 'id']);
       return products.filter(item => item.key.startsWith('jd:') && item.id === id);
     }
     if (!/^(item|h5\.m|main\.m|a\.m|world)\.taobao\.com$/.test(hostname) &&
         !/^(chaoshi\.)?detail(\.m)?\.tmall\.(com|hk)$/.test(hostname)) return [];
-    const id = searchParams.get('id') || searchParams.get('itemid') || pathname.match(/\/(?:i|item\/)(\d+)\.htm/)?.[1];
+    const id = readId(pathname.match(/\/(?:i|item\/)(\d+)\.htm/)?.[1], ['id', 'itemid']);
     const skus = [...searchParams.getAll('skuid'), ...searchParams.getAll('sku_id')];
     return products.filter(item => item.key.startsWith('taobao:') && item.id === id && skus.every(sku => sku === item.skuId));
   }

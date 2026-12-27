@@ -11,7 +11,7 @@ const exactHandLabel = new RegExp(`^(?:${handLabel})$`);
 function findLabeledPrice(text: string, label: string): number {
   // Keep the rows separate so a price on the previous row cannot bind to this label.
   const patterns = [
-    new RegExp(`(?:^|[|｜])\\s*[¥￥]\\s*${priceAmount}\\s*(?:${label})`),
+    new RegExp(`(?:^|[|｜])\\s*[¥￥]\\s*${priceAmount}\\s*(?:${label})(?!\\s*[:：])`),
     new RegExp(`(?:${label})\\s*[:：]?\\s*[¥￥]?\\s*${priceAmount}`),
   ];
   for (const row of text.split(/\r?\n/)) {
